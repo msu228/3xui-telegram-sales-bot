@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import uuid
+import re
 from collections import defaultdict
 from io import BytesIO
 
@@ -151,6 +152,9 @@ class PaymentStore:
     def _put(self, key, record):
         updated = dict(self.records)
         updated[key] = record
+        self.replace(updated)
+
+    def replace(self, updated):
         os.makedirs(os.path.dirname(os.path.abspath(self.filepath)), exist_ok=True)
         tmp = self.filepath + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -167,7 +171,36 @@ class PaymentStore:
             os.close(fd)
 
 payment_store = PaymentStore(PROCESSED_PAYMENTS_FILE)
+identity_store = PaymentStore(os.getenv("IDENTITY_USERS_FILE", "/root/xui-bot/users_identity.json"))
 trial_store = PaymentStore(os.getenv("TRIAL_USERS_FILE", "/root/xui-bot/trial_users.json"))
+
+def remember_identity(user):
+    if not user or user.is_bot:
+        return
+    key = str(user.id)
+    record = {"username": user.username, "name": user.full_name}
+    if identity_store.records.get(key) != record:
+        try:
+            identity_store.put(key, record)
+        except OSError:
+            logging.warning("Identity journal write failed")
+
+
+def user_label(uid):
+    rec = identity_store.records.get(str(uid), {})
+    name = rec.get("username")
+    return f"{uid} | " + (f"@{name}" if name else rec.get("name") or "ник неизвестен")
+
+
+async def refresh_identity(uid):
+    try:
+        chat = await bot.get_chat(uid)
+        record = {"username": chat.username, "name": " ".join(x for x in (chat.first_name, chat.last_name) if x)}
+        if identity_store.records.get(str(uid)) != record:
+            identity_store.put(str(uid), record)
+    except (TelegramAPIError, OSError):
+        pass
+
 
 # Ограничение обычных действий, платежные события не отбрасываются.
 
@@ -285,6 +318,7 @@ async def panel_call(fn, *args):
     async with panel_slots:
         return await asyncio.to_thread(fn, *args)
 
+
 MENUS = {
     "subs": ("📊 Мой кабинет", [("Посмотреть подписки", "my_sub"), ("Продлить премиум", "renew_premium_1m")]),
     "tariffs": ("🛒 Тарифы и доступ", [("🎁 Промо-доступ", "get_promo"), ("💎 Пробный премиум", "get_premium"), ("⭐ Купить / продлить на 30 дней", "renew_premium_1m"), ("ℹ️ Инфо", "show_info")]),
@@ -317,14 +351,37 @@ async def section_callback(callback):
     elif key in MENUS:
         await callback.message.edit_text(MENUS[key][0], reply_markup=section_keyboard(key))
 
+async def show_my_payments(message, uid):
+    rows = [(k, r) for k, r in payment_store.records.items() if str(r.get("tg_id")) == str(uid)]
+    labels = {"completed": "Начислено", "processing": "Обрабатывается", "review": "На проверке", "refunded": "Возвращено", "refund_pending": "Возврат на проверке"}
+    if not rows:
+        await message.answer("В журнале нет платежей, привязанных к вашему аккаунту. Если платили раньше, обратитесь в поддержку.")
+        return
+    for charge, rec in sorted(rows, key=lambda x: x[1].get("time", 0), reverse=True)[:10]:
+        await message.answer(f"ID платежа: {charge}\nДата: {audit_date(rec.get('time'))}\nСумма: {rec.get('amount', '?')} Stars\nСтатус: {labels.get(rec.get('status'), 'На проверке')}")
+
+
+@dp.message(Command("mypayments"))
+async def my_payments(message):
+    await show_my_payments(message, message.from_user.id)
+
+
+async def payment_help(message, uid):
+    await message.answer("Для запроса возврата скопируйте ID платежа из /mypayments и отправьте его в поддержку вместе с причиной. Не отправляйте ссылку подписки.\n" + get_contacts_text(), parse_mode="Markdown")
+    if not blocked(uid, "bot") and not blocked(uid, "mute"):
+        await message.answer("Написать администратору: /support")
+    await show_my_payments(message, uid)
+
+
 @dp.message(Command("paysupport"))
 async def pay_support(message):
-    await message.answer("По вопросам оплаты укажите ID платежа. Не отправляйте ссылку подписки.\n" + get_contacts_text(), parse_mode="Markdown")
+    await payment_help(message, message.from_user.id)
+
 
 @dp.callback_query(F.data == "pay_help")
 async def pay_help(callback):
     await callback.answer()
-    await pay_support(callback.message)
+    await payment_help(callback.message, callback.from_user.id)
 
 
 def get_contacts_text() -> str:
@@ -653,7 +710,7 @@ class XUIClient:
         return sub_uuid, email, expiry_ms, False
 
 
-    def renew_user_premium(self, tg_id: int, days=30, extra_bytes=PREMIUM_TOTAL_GB, plan=None, prepare=None):
+    def renew_user_premium(self, tg_id: int, days=30, extra_bytes=PREMIUM_TOTAL_GB, plan=None, prepare=None, verify=None):
         """Update the existing global client without deleting or resetting traffic."""
         from urllib.parse import quote
         email = f"prem_{tg_id}"
@@ -664,12 +721,15 @@ class XUIClient:
             raise RuntimeError("Configured premium inbound missing")
         entries = [(int(ib["id"]), cl) for ib in inbounds
                    for cl in self._parse_clients(ib) if cl.get("email") == email]
+        before = audit_profiles(inbounds, traffic=True).get(email, [])
         now = int(time.time() * 1000)
         if not entries:
+            if not days or not extra_bytes:
+                raise RuntimeError("New premium requires both days and traffic")
             client_uuid, sub_uuid = str(uuid.uuid4()), str(uuid.uuid4())
             expiry, total = now + days * 86400000, extra_bytes
             if prepare:
-                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(targets)})
+                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(targets), "before": before, "days": days, "extra_bytes": extra_bytes})
             self._sync_inbounds_exact(PREMIUM_INBOUND_IDS, email, tg_id,
                                       client_uuid, sub_uuid, GROUP_PREMIUM,
                                       total, expiry, PREMIUM_LIMIT_IP)
@@ -687,11 +747,11 @@ class XUIClient:
             if old_total < 0 or old_expiry < 0:
                 raise RuntimeError("Unsupported premium limit or expiry")
             total = old_total + extra_bytes if old_total else 0
-            expiry = max(now, old_expiry) + days * 86400000 if old_expiry else 0
+            expiry = (max(now, old_expiry) + days * 86400000 if old_expiry else 0) if days else old_expiry
             # Preserve existing memberships, add configured premium memberships.
             ids = {i for i, _ in entries} | targets
             if prepare:
-                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(ids)})
+                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(ids), "before": before, "days": days, "extra_bytes": extra_bytes})
             route = os.getenv("XUI_CLIENT_UPDATE_PATH", "/panel/api/clients/update/{email}")
             path = route.format(email=quote(email, safe=""), id=quote(client_uuid, safe=""))
             payload = {**client, "id": client_uuid, "email": email,
@@ -699,13 +759,16 @@ class XUIClient:
             res = self.session.post(self.base_url + path, json=payload, timeout=10)
             if res.status_code != 200 or not res.json().get("success"):
                 raise RuntimeError(f"Premium update failed (HTTP {res.status_code})")
-        confirmed = [(int(ib["id"]), cl) for ib in self.get_all_inbounds()
+        confirmed_snapshot = self.get_all_inbounds()
+        confirmed = [(int(ib["id"]), cl) for ib in confirmed_snapshot
                      for cl in self._parse_clients(ib) if cl.get("email") == email]
         if not ids <= {i for i, _ in confirmed} or any(
             str(cl.get("id")) != client_uuid or (cl.get("subId") or client_uuid) != sub_uuid
             or int(cl.get("totalGB", -1)) != total or int(cl.get("expiryTime", -1)) != expiry
             for _, cl in confirmed):
             raise RuntimeError("Premium update verification failed")
+        if verify:
+            verify(audit_profiles(confirmed_snapshot, traffic=True).get(email, []))
         return sub_uuid, email, expiry, total
 
     def get_user_subscriptions_summary(self, tg_id: int) -> str:
@@ -788,6 +851,141 @@ except Exception as e:
     exit(1)
 
 
+# Audit: one persisted baseline and per-user history; no traffic polling events.
+audit_store = PaymentStore(os.getenv("SUBSCRIPTION_AUDIT_FILE", "/root/xui-bot/subscription_audit.json"))
+audit_lock = threading.RLock()
+
+
+def audit_profiles(inbounds, traffic=False):
+    profiles = defaultdict(list)
+    for ib in inbounds:
+        settings = ib.get("settings", {})
+        if isinstance(settings, str):
+            settings = json.loads(settings)  # malformed snapshots must not look like deletions
+        if not isinstance(settings, dict) or not isinstance(settings.get("clients", []), list):
+            raise ValueError("Invalid inbound settings")
+        stats = {st.get("email"): st for st in (ib.get("clientStats") or []) if isinstance(st, dict)}
+        for c in settings.get("clients", []):
+            email = c.get("email", "")
+            if not isinstance(email, str) or not re.fullmatch(r"(?:tg|prem)_[0-9]+", email):
+                continue
+            # Hash identifiers: the audit must not duplicate usable subscription credentials.
+            row = {"inbound": int(ib["id"]), "total": int(c.get("totalGB") or 0),
+                   "expiry": int(c.get("expiryTime") or 0), "ip": c.get("limitIp"),
+                   "identity": hashlib.sha256(json.dumps([c.get("id"), c.get("subId")]).encode()).hexdigest()}
+            if traffic:
+                st = stats.get(email)
+                row["used"] = (int(st["up"]) + int(st["down"])) if st and st.get("up") is not None and st.get("down") is not None else None
+            profiles[email].append(row)
+    return {k: sorted(v, key=lambda r: (r["inbound"], r["identity"], r["total"], r["expiry"])) for k,v in profiles.items()}
+
+
+def audit_observe(inbounds, source="panel", uid=None, charge=None, force=False):
+    current = audit_profiles(inbounds)
+    with audit_store.lock:
+        data = audit_store.records
+        previous = data.get("baseline")
+        if previous is None:
+            audit_store.replace({**data, "baseline": current})
+            return
+        events = dict(data.get("events", {}))
+        changed = False
+        for email in sorted(set(previous) | set(current)):
+            before, after = previous.get(email, []), current.get(email, [])
+            owner = email.split("_", 1)[1]
+            own = uid is not None and owner == str(uid)
+            if before == after and not (force and own and email.startswith("prem_")):
+                continue
+            event = {"time": int(time.time()), "profile": email, "source": source if own else "panel", "before": before, "after": after}
+            if own and charge: event["charge"] = charge
+            events[owner] = [*events.get(owner, []), event]
+            changed = True
+        if changed or previous != current:
+            audit_store.replace({**data, "baseline": current, "events": events})
+
+
+def audited_operation(fn, uid, source, charge, *args):
+    # Serialize only audited mutations and scans, not ordinary read requests or bans.
+    with audit_lock:
+        try:
+            audit_observe(xui.get_all_inbounds())
+        except Exception:
+            logging.exception("Audit before mutation unavailable")
+        try:
+            result = fn(uid, *args)
+        except Exception:
+            try:
+                audit_observe(xui.get_all_inbounds(), source + " (не подтверждено)", uid, charge)
+            except Exception:
+                logging.exception("Audit after failed mutation unavailable")
+            raise
+        try:
+            audit_observe(xui.get_all_inbounds(), source, uid, charge, force=source in ("payment", "grant", "free renewal"))
+        except Exception:
+            # Never turn a confirmed payment into a retry solely due to audit failure.
+            logging.exception("Audit after confirmed mutation unavailable")
+        return result
+
+
+def audit_scan():
+    with audit_lock:
+        audit_observe(xui.get_all_inbounds())
+
+
+async def audit_loop():
+    while True:
+        try:
+            await panel_call(audit_scan)
+        except Exception:
+            logging.exception("Subscription audit scan failed")
+        await asyncio.sleep(300)
+
+
+def audit_date(ts):
+    return time.strftime("%d.%m.%Y %H:%M:%S UTC", time.gmtime(ts)) if ts else "неизвестно"
+
+
+def audit_state(rows):
+    if rows is None: return "нет исторических данных"
+    if not rows: return "профиль отсутствует"
+    groups = defaultdict(list)
+    for r in rows:
+        groups[(r["total"], r["expiry"], r.get("ip"))].append(r["inbound"])
+    lines = [f"Инбаунды {','.join(map(str, ids))}: лимит {format_bytes(total) if total else 'безлимит'}, до {format_expiry_human(expiry)}, IP {ip}" for (total, expiry, ip), ids in groups.items()]
+    if any("used" in r for r in rows):
+        lines.append("Расход по инбаундам: " + ", ".join(f"{r['inbound']}: {format_bytes(r['used']) if r.get('used') is not None else 'нет данных'}" for r in rows))
+    return "\n".join(lines)
+
+
+def payment_keyboard(charge):
+    # Telegram callback_data is limited to 64 bytes; use a stable digest instead.
+    token = hashlib.sha256(charge.encode()).hexdigest()[:32]
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Подробнее", callback_data="paydetail:"+token)]])
+
+
+async def send_payment_detail(message, charge):
+    rec = payment_store.records.get(charge)
+    if rec is None:
+        await message.answer("Платёж не найден."); return
+    plan = rec.get("plan") or {}
+    uid = rec.get("tg_id")
+    lines = [f"Платёж {charge}", f"UID: {user_label(uid)}", f"Ник при оплате: {rec.get('username') or 'неизвестен'}", f"Дата: {audit_date(rec.get('time'))}", f"Сумма: {rec.get('amount','?')} Stars | {rec.get('status','?')}", "До начисления:\n"+audit_state(plan.get("before"))]
+    if plan:
+        lines.append(f"План: {plan.get('days','?')} дней, {format_bytes(plan['extra_bytes']) if 'extra_bytes' in plan else 'не записано'}; лимит {format_bytes(plan['total']) if plan['total'] else 'безлимит'}, до {format_expiry_human(plan['expiry'])}")
+    lines.append(("Снимок при поздней сверке (не на момент оплаты):\n" if rec.get("reconciled") else "Подтверждённый снимок:\n")+audit_state(rec.get("after")))
+    if rec.get("verified_at"): lines.append("Проверено: "+audit_date(rec["verified_at"]))
+    if uid:
+        try:
+            ibs = await panel_call(xui.get_all_inbounds)
+            lines.append("Сейчас в панели:\n"+audit_state(audit_profiles(ibs, True).get(f"prem_{uid}", [])))
+        except Exception:
+            lines.append("Текущее состояние недоступно.")
+    lines.append("Расход показан отдельно по инбаундам: суммирование может дублировать глобальные счётчики.")
+    text = "\n\n".join(lines)
+    for start in range(0,len(text),3500):
+        await message.answer(text[start:start+3500])
+
+
 def build_qr_photo(link: str) -> BufferedInputFile:
     qr_img = qrcode.make(link)
     bio = BytesIO()
@@ -800,7 +998,7 @@ async def send_promo_access(target_message: types.Message, tg_id: int):
     async with user_locks[tg_id]:
         if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
             raise RuntimeError("Access restricted")
-        sub_uuid, email, already_exists = await panel_call(xui.process_user_promo, tg_id)
+        sub_uuid, email, already_exists = await panel_call(audited_operation, xui.process_user_promo, tg_id, "promo", None)
 
     sub_link = f"{XUI_PUBLIC_URL}/pablodirov/{sub_uuid}"
     photo = build_qr_photo(sub_link)
@@ -840,7 +1038,7 @@ async def send_premium_get_or_sync(target_message: types.Message, tg_id: int):
             return
         trial_store.put(str(tg_id), {"status": "reserved", "time": int(time.time())})
         sub_uuid, email, expiry_ms, already_exists = await panel_call(
-            xui.get_or_sync_user_premium_3d, tg_id
+            audited_operation, xui.get_or_sync_user_premium_3d, tg_id, "trial/sync", None
         )
 
     sub_link = f"{XUI_PUBLIC_URL}/pablodirov/{sub_uuid}"
@@ -909,7 +1107,7 @@ async def trigger_premium_renew_action(target_message, tg_id):
             if unresolved(tg_id):
                 await target_message.answer("Предыдущий платёж требует проверки. /paysupport")
                 return
-            result = await panel_call(xui.renew_user_premium, tg_id)
+            result = await panel_call(audited_operation, xui.renew_user_premium, tg_id, "free renewal", None)
         await send_renew_result(target_message, result)
         return
     await target_message.answer_invoice(
@@ -942,9 +1140,9 @@ async def on_successful_payment(message):
             return
         old = payment_store.records.get(charge)
         if old:
-            await message.answer("Платёж уже учтён." if old["status"] == "completed" else "Платёж требует проверки. Обратитесь в /paysupport.")
+            await message.answer(("Платёж уже учтён." if old["status"] == "completed" else "Платёж уже зарегистрирован. Статус: " + old["status"]) + f"\nID платежа: {charge}\n/mypayments — история платежей")
             return
-        record = {"tg_id": uid, "amount": p.total_amount, "payload": p.invoice_payload, "currency": p.currency, "time": int(time.time()), "status": "review"}
+        record = {"tg_id": uid, "username": message.from_user.username, "amount": p.total_amount, "payload": p.invoice_payload, "currency": p.currency, "time": int(time.time()), "status": "review"}
         try:
             payment_store.put(charge, record)
             if not valid_payment(p.invoice_payload, uid, p.currency, p.total_amount):
@@ -963,7 +1161,9 @@ async def on_successful_payment(message):
                 raise RuntimeError("Earlier payment requires review")
             def prepare(plan):
                 payment_store.put(charge, {**record, "status": "processing", "plan": plan})
-            result = await panel_call(xui.renew_user_premium, uid, 30, PREMIUM_TOTAL_GB, None, prepare)
+            def verify(after):
+                payment_store.put(charge, {**payment_store.records[charge], "after": after, "verified_at": int(time.time())})
+            result = await panel_call(audited_operation, xui.renew_user_premium, uid, "payment", charge, 30, PREMIUM_TOTAL_GB, None, prepare, verify)
             payment_store.put(charge, {**payment_store.records[charge], "status": "completed"})
             trial_store.put(str(uid), {"status": "used"})
         except Exception:
@@ -976,6 +1176,7 @@ async def on_successful_payment(message):
             await message.answer(f"Оплата получена, но активация требует проверки. /paysupport. ID: {charge}")
             return
     # Ошибка доставки QR не должна приводить к повторному продлению.
+    await message.answer(f"Оплата подтверждена: {p.total_amount} Stars.\nID платежа: {charge}\nИстория: /mypayments\nДля запроса возврата: /paysupport")
     await send_renew_result(message, result)
 
 
@@ -1254,11 +1455,12 @@ def moderation_keyboard(uid):
 class ModerationMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = getattr(event, "from_user", None)
+        remember_identity(user)
         if not user or user.id == SUPPORT_ADMIN_ID or getattr(event, "successful_payment", None):
             return await handler(event, data)
         uid = user.id
         action = getattr(event, "data", None) or getattr(event, "text", None) or ""
-        if blocked(uid, "bot") and action not in ("/paysupport", "pay_help", "show_contacts", "📬 Контакты"):
+        if blocked(uid, "bot") and action not in ("/mypayments", "/paysupport", "pay_help", "show_contacts", "📬 Контакты"):
             if isinstance(event, types.CallbackQuery):
                 await event.answer("Доступ к боту ограничен.")
             elif action == "/start":
@@ -1374,7 +1576,7 @@ async def moderation_command(message):
     parts = message.text.split()
     cmd = parts[0].split("@")[0][1:]
     if cmd == "banlist":
-        rows = [f"{uid}: " + ", ".join(k for k in ("bot", "mute", "vpn") if rec.get(k)) for uid, rec in ban_store.records.items() if any(rec.get(k) for k in ("bot", "mute", "vpn"))]
+        rows = [f"{user_label(uid)}: " + ", ".join(k for k in ("bot", "mute", "vpn") if rec.get(k)) for uid, rec in ban_store.records.items() if any(rec.get(k) for k in ("bot", "mute", "vpn"))]
         for i in range(0, len(rows), 50):
             await message.answer("\n".join(rows[i:i+50]))
         if not rows:
@@ -1418,10 +1620,12 @@ def unresolved(uid, exclude=None):
     return any(k != exclude and r.get('tg_id') == uid and r.get('status') not in ('completed', 'refunded') for k,r in payment_store.records.items())
 
 ADMIN_HELP = {
+    'payment': '/payment CHARGE_ID — детали платежа', 'history': '/history ID — история подписок',
     'payments': '/payments — последние платежи', 'pending': '/pending — незавершённые платежи',
     'reconcile': '/reconcile CHARGE_ID — сверить начисление с панелью (без повторного начисления)',
     'refund': '/refund CHARGE_ID confirm — вернуть Stars (доступ не отзывается)',
     'userinfo': '/userinfo ID — информация о клиенте', 'grant': '/grant ID DAYS GB — начислить дни и GiB',
+    'grantdays': '/grantdays ID DAYS — только дни', 'grantgb': '/grantgb ID GB — только GiB',
     'stats': '/stats — статистика', 'banlist': '/banlist — блокировки',
     'ban': '/ban ID — бан бота', 'unban': '/unban ID — снять бан', 'mute': '/mute ID — мут',
     'unmute': '/unmute ID — снять мут', 'banvpn': '/banvpn ID — отключить VPN', 'unbanvpn': '/unbanvpn ID — восстановить VPN',
@@ -1429,16 +1633,39 @@ ADMIN_HELP = {
 
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data='adm:'+cmd) for label,cmd in row] for row in [
-        [('💳 Платежи','payments'),('⏳ Ожидают','pending')], [('👤 Клиент','userinfo'),('➕ Начислить','grant')],
-        [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('📖 Все команды','help')]]])
+        [('💳 Платежи','payments'),('⏳ Ожидают','pending')], [('🧾 Платёж','payment'),('📜 История','history')], [('👤 Клиент','userinfo'),('➕ Начислить','grant')],
+        [('📅 Дни','grantdays'),('💾 Трафик','grantgb')], [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('📖 Все команды','help')]]])
 
 async def admin_run(message, cmd, args):
+    if cmd in ('grantdays', 'grantgb'):
+        if len(args) != 2:
+            await message.answer(ADMIN_HELP[cmd]); return
+        args = [args[0], args[1], '0'] if cmd == 'grantdays' else [args[0], '0', args[1]]
+        cmd = 'grant'
+
     if cmd in ('admin','help'):
         await message.answer('Панель администратора\n\n'+'\n'.join(ADMIN_HELP.values()), reply_markup=admin_keyboard()); return
+    if cmd == 'payment':
+        if len(args)!=1: await message.answer(ADMIN_HELP[cmd]); return
+        await send_payment_detail(message,args[0]); return
+    if cmd == 'history':
+        if len(args)!=1 or not args[0].isdigit(): await message.answer(ADMIN_HELP[cmd]); return
+        uid = int(args[0])
+        try: await panel_call(audit_scan)
+        except Exception: await message.answer('Панель недоступна; показана сохранённая история.')
+        rows = audit_store.records.get('events',{}).get(str(uid),[])
+        await message.answer(f'История {user_label(uid)}: {len(rows)} событий; последние 15. Изменения панели — время обнаружения.')
+        for event in reversed(rows[-15:]):
+            before, after = event['before'], event['after']
+            text = f"{audit_date(event['time'])} | {event['profile']} | {event['source']}\nДо: {audit_state(before)}\nПосле: {audit_state(after)}"
+            if before and after and {r['identity'] for r in before} != {r['identity'] for r in after}: text += '\nИзменён UUID/subId.'
+            if event.get('charge'): text += '\nПлатёж: '+event['charge']
+            for start in range(0,len(text),3500): await message.answer(text[start:start+3500])
+        return
     if cmd in ('payments','pending'):
         rows = [(k,r) for k,r in payment_store.records.items() if cmd=='payments' or r.get('status') not in ('completed','refunded')]
         for k,r in reversed(rows[-15:]):
-            await message.answer(f"{k}\nUID: {r.get('tg_id','?')} | {r.get('amount','?')} Stars | {r.get('status','?')}")
+            await message.answer(f"{k}\nUID: {user_label(r.get('tg_id','?'))} | {r.get('amount','?')} Stars | {r.get('status','?')}\n{audit_date(r.get('time'))}", reply_markup=payment_keyboard(k))
         if not rows: await message.answer('Нет записей.')
         return
     if cmd == 'stats':
@@ -1466,7 +1693,7 @@ async def admin_run(message, cmd, args):
             ibs = await panel_call(xui.get_all_inbounds)
             entries = [(int(ib['id']),c) for ib in ibs for c in xui._parse_clients(ib) if c.get('email') == f'prem_{uid}']
             if set(plan['ids']) <= {i for i,c in entries} and all(str(c.get('id'))==plan['id'] and (c.get('subId') or plan['id'])==plan['subId'] and int(c.get('expiryTime',-1))==plan['expiry'] and int(c.get('totalGB',-1))==plan['total'] for i,c in entries):
-                payment_store.put(charge,{**rec,'status':'completed'}); await message.answer('Начисление подтверждено. Повторного продления нет.')
+                payment_store.put(charge,{**rec,'status':'completed','after':audit_profiles(ibs, True).get(f'prem_{uid}', []),'verified_at':int(time.time()),'reconciled':True}); await message.answer('Начисление подтверждено. Повторного продления нет.')
             else: await message.answer('План не совпадает с панелью. Автоматически ничего не начислено.')
         return
     if cmd in ('userinfo','grant'):
@@ -1474,7 +1701,8 @@ async def admin_run(message, cmd, args):
         uid=int(args[0])
         if cmd=='userinfo':
             ibs=await panel_call(xui.get_all_inbounds)
-            lines=[f'UID: {uid}', 'Блокировки: '+', '.join(k for k in ('bot','mute','vpn') if blocked(uid,k))]
+            await refresh_identity(uid)
+            lines=[f'UID: {user_label(uid)}', 'Блокировки: '+', '.join(k for k in ('bot','mute','vpn') if blocked(uid,k))]
             for ib in ibs:
                 for c in xui._parse_clients(ib):
                     if c.get('email') in (f'tg_{uid}',f'prem_{uid}'):
@@ -1482,15 +1710,19 @@ async def admin_run(message, cmd, args):
             await message.answer('\n'.join(lines)[:3900],reply_markup=moderation_keyboard(uid)); return
         if len(args)!=3 or not all(a.isdigit() and len(a)<=7 for a in args[1:]): await message.answer(ADMIN_HELP[cmd]); return
         days,gb=map(int,args[1:]);
-        if not (1<=days<=3650 and 1<=gb<=100000): await message.answer('Допустимо 1–3650 дней, 1–100000 GiB.'); return
+        if not (0<=days<=3650 and 0<=gb<=100000 and (days or gb)): await message.answer('Допустимо 0–3650 дней, 0–100000 GiB; хотя бы одно значение больше нуля.'); return
         async with user_locks[uid]:
             if blocked(uid,'vpn') or unresolved(uid): await message.answer('VPN заблокирован или есть незавершённый платёж.'); return
-            result=await panel_call(xui.renew_user_premium,uid,days,gb*1024**3)
+            if not days or not gb:
+                ibs = await panel_call(xui.get_all_inbounds)
+                if not any(c.get('email') == f'prem_{uid}' for ib in ibs for c in xui._parse_clients(ib)):
+                    await message.answer('Для нового клиента укажите и дни, и трафик.'); return
+            result=await panel_call(audited_operation,xui.renew_user_premium,uid,"grant",None,days,gb*1024**3)
             trial_store.put(str(uid),{'status':'used'})
-        await message.answer(f'Начислено: {uid}, до {format_expiry_human(result[2])}, лимит {format_bytes(result[3]) if result[3] else "Безлимит"}.'); return
+        await message.answer(f'Начислено: {user_label(uid)}, до {format_expiry_human(result[2])}, лимит {format_bytes(result[3]) if result[3] else "Безлимит"}.'); return
     await message.answer(ADMIN_HELP.get(cmd,'Используйте /admin'))
 
-@dp.message(Command('admin','payments','pending','reconcile','refund','userinfo','grant','stats'))
+@dp.message(Command('admin','payment','history','payments','pending','reconcile','refund','userinfo','grant','grantdays','grantgb','stats'))
 async def admin_command(message):
     if message.from_user.id != SUPPORT_ADMIN_ID: return
     parts=message.text.split(); cmd=parts[0][1:].split('@')[0]
@@ -1499,6 +1731,14 @@ async def admin_command(message):
         logging.warning('Admin operation %s failed: %s',cmd,type(e).__name__)
         await message.answer('Операция не подтверждена. Проверьте журнал и панель перед повтором.')
 
+@dp.callback_query(F.data.startswith('paydetail:'))
+async def payment_detail_callback(callback):
+    await callback.answer()
+    if callback.from_user.id != SUPPORT_ADMIN_ID: return
+    token = callback.data.split(':',1)[1]
+    charge = next((k for k in payment_store.records if hashlib.sha256(k.encode()).hexdigest()[:32] == token), None)
+    if charge: await send_payment_detail(callback.message, charge)
+
 @dp.callback_query(F.data.startswith('adm:'))
 async def admin_callback(callback):
     await callback.answer()
@@ -1506,7 +1746,7 @@ async def admin_callback(callback):
     cmd=callback.data[4:]
     try:
         if cmd=='banlist':
-            rows=[f"{uid}: "+', '.join(k for k in ('bot','mute','vpn') if r.get(k)) for uid,r in ban_store.records.items() if any(r.get(k) for k in ('bot','mute','vpn'))]
+            rows=[f"{user_label(uid)}: "+', '.join(k for k in ('bot','mute','vpn') if r.get(k)) for uid,r in ban_store.records.items() if any(r.get(k) for k in ('bot','mute','vpn'))]
             for i in range(0,len(rows),50): await callback.message.answer('\n'.join(rows[i:i+50]))
             if not rows: await callback.message.answer('Список пуст.')
         else: await admin_run(callback.message,cmd,[])
@@ -1578,6 +1818,10 @@ async def support_receive(message):
 
 async def on_startup(bot: Bot):
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    try:
+        await bot.set_my_commands([types.BotCommand(command=k, description=v) for k,v in [("start","Главное меню"),("mypayments","Мои платежи"),("paysupport","Помощь с оплатой"),("support","Поддержка"),("cancel","Закрыть обращение"),("myid","Мой Telegram ID")]])
+    except TelegramAPIError:
+        logging.warning("User command menu setup failed")
     if SUPPORT_ADMIN_ID:
         try:
             await bot.set_my_commands([types.BotCommand(command="admin", description="Панель администратора"), types.BotCommand(command="start", description="Главное меню")] + [types.BotCommand(command=k, description=v.split(" — ")[-1][:100]) for k,v in ADMIN_HELP.items()], scope=types.BotCommandScopeChat(chat_id=SUPPORT_ADMIN_ID))
@@ -1588,7 +1832,12 @@ async def on_startup(bot: Bot):
 async def main():
     dp.startup.register(on_startup)
     logging.info("Бот запущен и ожидает сообщения...")
-    await dp.start_polling(bot, tasks_concurrency_limit=64)
+    task = asyncio.create_task(audit_loop())
+    try:
+        await dp.start_polling(bot, tasks_concurrency_limit=64)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 if __name__ == "__main__":
