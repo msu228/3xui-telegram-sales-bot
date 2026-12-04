@@ -1,9 +1,10 @@
+import texts as T
 import asyncio
 import hmac
 import hashlib
 import threading
 from aiogram import BaseMiddleware
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 from aiogram.filters import Command
 import json
 import logging
@@ -110,7 +111,7 @@ STARS_RENEW_PRICE = 1
 # Контакты
 
 # Единое уведомление об условиях
-TERMS_NOTICE = "Пользуясь любыми услугами, вы соглашаетесь с условиями (см. Инфо).\n"
+TERMS_NOTICE = T.TERMS_NOTICE
 # ==================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -272,7 +273,7 @@ class AntiFlood(BaseMiddleware):
         # Ограничиваем размер очереди.
         if len(actions) >= 2 or self.active >= self.max_active:
             await self.acknowledge(
-                event, "⏳ Секундочку..."
+                event, T.FLOOD_BUSY
             )
             return
 
@@ -293,7 +294,7 @@ class AntiFlood(BaseMiddleware):
 
                 if wait > 0:
                     await self.acknowledge(
-                        event, "⏳ Обрабатываем запрос..."
+                        event, T.FLOOD_WAIT
                     )
                     await asyncio.sleep(wait)
 
@@ -320,10 +321,10 @@ async def panel_call(fn, *args):
 
 
 MENUS = {
-    "subs": ("📊 Мой кабинет", [("Посмотреть подписки", "my_sub"), ("Продлить премиум", "renew_premium_1m")]),
-    "tariffs": ("🛒 Тарифы и доступ", [("🎁 Промо-доступ", "get_promo"), ("💎 Пробный премиум", "get_premium"), ("⭐ Купить / продлить на 30 дней", "renew_premium_1m"), ("ℹ️ Инфо", "show_info")]),
-    "tools": ("🛠 Халявные плюшки", [("🌐 DNS-туннель", "get_dns_tunnel"), ("📘 Руководство", "get_manual")]),
-    "support": ("💬Инфо и Поддержка", [("✉️ Написать администратору", "support_open"), ("📬 Контакты", "show_contacts"), ("ℹ️ Условия", "show_info")]),
+    "subs": (T.MENU_SUBS, [(T.BUTTON_MY_SUB, "my_sub"), (T.BUTTON_RENEW_PREMIUM_1M, "renew_premium_1m")]),
+    "tariffs": (T.MENU_TARIFFS, [(T.BUTTON_GET_PROMO, "get_promo"), (T.BUTTON_GET_PREMIUM, "get_premium"), (T.BUTTON_RENEW_PREMIUM_1M_2, "renew_premium_1m"), (T.BUTTON_SHOW_INFO, "show_info")]),
+    "tools": (T.MENU_TOOLS, [(T.BUTTON_GET_DNS_TUNNEL, "get_dns_tunnel"), (T.BUTTON_GET_MANUAL, "get_manual")]),
+    "support": (T.MENU_SUPPORT, [(T.BUTTON_SUPPORT_OPEN, "support_open"), (T.BUTTON_SHOW_CONTACTS, "show_contacts"), (T.BUTTON_SHOW_INFO_2, "show_info")]),
 }
 
 def get_main_reply_keyboard():
@@ -331,15 +332,44 @@ def get_main_reply_keyboard():
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=x) for x in labels[:2]], [KeyboardButton(text=x) for x in labels[2:]]], resize_keyboard=True, is_persistent=True)
 
 def section_keyboard(key):
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c)] for t,c in MENUS[key][1]] + [[InlineKeyboardButton(text="« Главное меню", callback_data="menu_home")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c)] for t,c in MENUS[key][1]] + [[InlineKeyboardButton(text=T.SECTION_KEYBOARD_INLINEKEYBOARDBUTTON, callback_data="menu_home")]])
 
 def get_start_inline_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=v[0], callback_data="menu_"+k)] for k,v in MENUS.items()])
 
-@dp.message(F.text.in_([v[0] for v in MENUS.values()]))
+# Accept labels from older persistent Telegram reply keyboards as well.
+MENU_LABELS = {v[0]: k for k, v in MENUS.items()}
+MENU_LABELS.update({
+    "📊 Мой кабинет": "subs", "🛒 Тарифы и доступ": "tariffs",
+    "🛠 Халявные плюшки": "tools", "💬Инфо и Поддержка": "support",
+    "📊 Мои подписки": "subs", "Мои подписки": "subs",
+    "💬 Поддержка": "support", "Поддержка": "support",
+    "💬 Инфо и Поддержка": "support",
+    "🛠 Инструменты": "tools", "🛠️ Инструменты": "tools",
+    "Инструменты": "tools", "🛠️ Халявные плюшки": "tools",
+})
+
+for key, (label, _) in MENUS.items():
+    if not label.strip() or label.startswith("/") or label in {"📊 Моя подписка", "ℹ️ Инфо", "📬 Контакты", "🎁 Промо-доступ", "💎 Получить премиум", "🔄 Продлить премиум (+30 дней)", "🌐 DNS-туннель (free)", "📘 Руководство пользования сетью"} or MENU_LABELS.get(label) != key or sum(v[0] == label for v in MENUS.values()) != 1:
+        raise ValueError(f"Conflicting menu label: {label}")
+
+# Keep previously published reply-keyboard labels across restarts.
+menu_store = PaymentStore(os.getenv("MENU_LABELS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "menu_labels.json")))
+for label, key in menu_store.records.items():
+    if key in MENUS and label not in MENU_LABELS:
+        MENU_LABELS[label] = key
+for key, (label, _) in MENUS.items():
+    if menu_store.records.get(label, key) != key:
+        raise ValueError(f"Menu label was previously assigned to another section: {label}")
+if menu_store.records != MENU_LABELS:
+    menu_store.replace(MENU_LABELS)
+
+@dp.message(F.text.in_(list(MENU_LABELS)))
 async def section_reply(message):
     support_sessions.pop(message.from_user.id, None)
-    key = next(k for k,v in MENUS.items() if v[0] == message.text)
+    key = MENU_LABELS[message.text]
+    if message.text != MENUS[key][0]:
+        await message.answer(T.SECTION_REPLY_ANSWER, reply_markup=get_main_reply_keyboard())
     await message.answer(MENUS[key][0], reply_markup=section_keyboard(key))
 
 @dp.callback_query(F.data.startswith("menu_"))
@@ -347,7 +377,7 @@ async def section_callback(callback):
     key = callback.data[5:]
     await callback.answer()
     if key == "home":
-        await callback.message.edit_text("Главное меню", reply_markup=get_start_inline_keyboard())
+        await callback.message.edit_text(T.SECTION_CALLBACK_EDIT_TEXT, reply_markup=get_start_inline_keyboard())
     elif key in MENUS:
         await callback.message.edit_text(MENUS[key][0], reply_markup=section_keyboard(key))
 
@@ -355,10 +385,10 @@ async def show_my_payments(message, uid):
     rows = [(k, r) for k, r in payment_store.records.items() if str(r.get("tg_id")) == str(uid)]
     labels = {"completed": "Начислено", "processing": "Обрабатывается", "review": "На проверке", "refunded": "Возвращено", "refund_pending": "Возврат на проверке"}
     if not rows:
-        await message.answer("В журнале нет платежей, привязанных к вашему аккаунту. Если платили раньше, обратитесь в поддержку.")
+        await message.answer(T.SHOW_MY_PAYMENTS_ANSWER)
         return
     for charge, rec in sorted(rows, key=lambda x: x[1].get("time", 0), reverse=True)[:10]:
-        await message.answer(f"ID платежа: {charge}\nДата: {audit_date(rec.get('time'))}\nСумма: {rec.get('amount', '?')} Stars\nСтатус: {labels.get(rec.get('status'), 'На проверке')}")
+        await message.answer(T.SHOW_MY_PAYMENTS_ANSWER_2.format(charge, audit_date(rec.get('time')), rec.get('amount', '?'), labels.get(rec.get('status'), 'На проверке')))
 
 
 @dp.message(Command("mypayments"))
@@ -367,9 +397,9 @@ async def my_payments(message):
 
 
 async def payment_help(message, uid):
-    await message.answer("Для запроса возврата скопируйте ID платежа из /mypayments и отправьте его в поддержку вместе с причиной. Не отправляйте ссылку подписки.\n" + get_contacts_text(), parse_mode="Markdown")
+    await message.answer(T.PAYMENT_HELP_ANSWER + get_contacts_text(), parse_mode="Markdown")
     if not blocked(uid, "bot") and not blocked(uid, "mute"):
-        await message.answer("Написать администратору: /support")
+        await message.answer(T.PAYMENT_HELP_ANSWER_2)
     await show_my_payments(message, uid)
 
 
@@ -386,9 +416,7 @@ async def pay_help(callback):
 
 def get_contacts_text() -> str:
     return (
-        "📬 **Контакты:**\n\n"
-        f"• **Email:** `{CONTACT_EMAIL}`\n"
-        f"• **SimpleX:** {CONTACT_SIMPLEX}"
+        T.GET_CONTACTS_TEXT.format(CONTACT_EMAIL, CONTACT_SIMPLEX)
     )
 
 
@@ -397,27 +425,10 @@ def get_tariffs_info_text() -> str:
     renew_price_note = (
         f" **{STARS_RENEW_PRICE} ⭐ XTR**"
         if RENEW_REQUIRES_STARS
-        else "**бесплатно (тестовый режим без списания звёзд)**"
+        else T.GET_TARIFFS_INFO_TEXT
     )
     return (
-        "ℹ️ **Информация о сервисе и условиях:**\n\n"
-        "• **Формат работы:** сервис предоставляется **As Is** («как есть»), без каких-либо гарантий и SLA.\n"
-        "• **Запрещено:**\n 1) Нарушение законодательства страны Вашего пребывания и стран, где расположены сервера, спам, DoS-атаки. \n"
-        "2) Скачивание и разадча защищенного авторским правом контента через подключения, кроме тех, где разрешено явно.\n"
-        "3) Использование сервиса в коммерческих целях, публичных VPN/proxy, создание чрезмерно выскокой нагрузки/объемов трафика без разрешения админа.\n"
-        "• Нарушения могут привести к бану без компенсации.\n\n"
-        "• **Характер проекта:** проект некоммерческий — донаты ставят целью отбить затраты на инфраструктуру. За донаты live-женскими нюдсами можно получить халявный вечный премиум\n"
-        "• **Безопасность оплаты звёздами:** платить Telegram Stars безопасно, т.к. экстремист — Пабло, а не его телеграм.\n\n"
-        "1️⃣ **Промо-доступ:**\n"
-        f"• Трафик: Безлимит | Устройства: До {PROMO_LIMIT_IP} IP одновременно\n\n"
-        "2️⃣ **Премиум:**\n"
-        f"• «💎 Получить премиум» — **бесплатно (0 ⭐)** на **{PREMIUM_INITIAL_DAYS} дня** с лимитом **1 ТБ** (или синхронизация, если аккаунт уже создан)\n"
-        f"• «🔄 Продлить премиум (+30 дней)» — продлевает на **+{PREMIUM_RENEW_DAYS} дней**, добавляет остаток старого лимита к новому лимиту **1 ТБ** ({renew_price_note})\n"
-        f"• Устройства: До {PREMIUM_LIMIT_IP} IP одновременно\n\n"
-        "3️⃣ **DNS-туннель (free):**\n"
-        "• Резервный канал связи для мессенджеров при жёстких ограничениях мобильного интернета\n\n"
-        "• LTE сейчас на т/о\n"
-        f"{TERMS_NOTICE}"
+        T.GET_TARIFFS_INFO_TEXT_2.format(PROMO_LIMIT_IP, PREMIUM_INITIAL_DAYS, PREMIUM_RENEW_DAYS, renew_price_note, PREMIUM_LIMIT_IP, TERMS_NOTICE)
     )
 
 
@@ -431,26 +442,17 @@ def get_dns_tunnel_text() -> str:
             if raw_content:
                 if len(raw_content) > 2500:
                     raw_content = raw_content[:2500].rstrip() + "\n... (список обрезан)"
-                resolvers_block = f"📋 **Список резолверов:**\n```\n{raw_content}\n```\n\n"
+                resolvers_block = T.GET_DNS_TUNNEL_TEXT.format(raw_content)
             else:
-                resolvers_block = "📋 **Список резолверов:** файл пуст.\n\n"
+                resolvers_block = T.GET_DNS_TUNNEL_TEXT_2
         except Exception as e:
             logging.error("Не удалось прочитать ")
-            resolvers_block = "📋 Список резолверов временно недоступен.\n\n"
+            resolvers_block = T.GET_DNS_TUNNEL_TEXT_3
     else:
-        resolvers_block = "📋 Список резолверов временно недоступен.\n\n"
+        resolvers_block = T.GET_DNS_TUNNEL_TEXT_4
 
     return (
-        "🌐 **DNS-туннель (free)**\n\n"
-        f"• **Сервер:** `{DNS_TUNNEL_SERVER}`\n"
-        f"• **Пароль:** `{DNS_TUNNEL_PASSWORD}`\n\n"
-        f"{resolvers_block}"
-        "📱 **Клиенты:**\n"
-        "• [MasterDnsVPN](https://github.com/masterking32/MasterDnsVPN/blob/main/README_RU.MD)\n"
-        "• Клиенты под Android: [MasterDnsVPN-AndroidClient](https://github.com/Hidden-Node/MasterDnsVPN-AndroidClient)\n"
-        "• Для яблодрочеров [NexaTunel App](https://apps.apple.com/app/id6766783641)\n\n"
-        "DNS-туннель -- заяц-тормоз, но чатиться позволит даже в условиях жесткого органичения мобильного интернета.\n\n"
-        f"{TERMS_NOTICE}"
+        T.GET_DNS_TUNNEL_TEXT_5.format(DNS_TUNNEL_SERVER, DNS_TUNNEL_PASSWORD, resolvers_block, TERMS_NOTICE)
     )
 
 
@@ -960,13 +962,13 @@ def audit_state(rows):
 def payment_keyboard(charge):
     # Telegram callback_data is limited to 64 bytes; use a stable digest instead.
     token = hashlib.sha256(charge.encode()).hexdigest()[:32]
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Подробнее", callback_data="paydetail:"+token)]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.PAYMENT_KEYBOARD_INLINEKEYBOARDBUTTON, callback_data="paydetail:"+token)]])
 
 
 async def send_payment_detail(message, charge):
     rec = payment_store.records.get(charge)
     if rec is None:
-        await message.answer("Платёж не найден."); return
+        await message.answer(T.SEND_PAYMENT_DETAIL_ANSWER); return
     plan = rec.get("plan") or {}
     uid = rec.get("tg_id")
     lines = [f"Платёж {charge}", f"UID: {user_label(uid)}", f"Ник при оплате: {rec.get('username') or 'неизвестен'}", f"Дата: {audit_date(rec.get('time'))}", f"Сумма: {rec.get('amount','?')} Stars | {rec.get('status','?')}", "До начисления:\n"+audit_state(plan.get("before"))]
@@ -1004,22 +1006,16 @@ async def send_promo_access(target_message: types.Message, tg_id: int):
     photo = build_qr_photo(sub_link)
 
     header_text = (
-        "ℹ️ **Промо-доступ обновлён:**\n\n"
+        T.SEND_PROMO_ACCESS
         if already_exists
-        else "✅ **Ваш промо-доступ успешно создан!**\n\n"
+        else T.SEND_PROMO_ACCESS_2
     )
 
     await target_message.answer_photo(
         photo=photo,
         caption=(
             header_text
-            + "♾ **Трафик:** Безлимит\n"
-            f"📱 **Устройства:** До {PROMO_LIMIT_IP} IP одновременно\n\n"
-            "🔗 **Ваша ссылка на подписку:**\n"
-            f"`{sub_link}`\n\n"
-            "Рекомендуемые клиенты: Happ, Streisland, Shadowrocket, Eclave, v2rayNG, INCY, Throne.\n"
-            "NO TORRENT! NO SPAM! Иначе - БАН!\n"
-            f"{TERMS_NOTICE}"
+            + T.SEND_PROMO_ACCESS_ANSWER_PHOTO.format(PROMO_LIMIT_IP, sub_link, TERMS_NOTICE)
         ),
         parse_mode="Markdown",
     )
@@ -1031,10 +1027,10 @@ async def send_premium_get_or_sync(target_message: types.Message, tg_id: int):
             raise RuntimeError("Access restricted")
         existing = await panel_call(xui._find_existing_premium_client, tg_id)
         if unresolved(tg_id):
-            await target_message.answer("Предыдущий платёж требует проверки. /paysupport")
+            await target_message.answer(T.SEND_PREMIUM_GET_OR_SYNC_ANSWER)
             return
         if not existing and str(tg_id) in trial_store.records:
-            await target_message.answer("Пробный премиум уже использован. Вы можете оформить платную подписку.")
+            await target_message.answer(T.SEND_PREMIUM_GET_OR_SYNC_ANSWER_2)
             return
         trial_store.put(str(tg_id), {"status": "reserved", "time": int(time.time())})
         sub_uuid, email, expiry_ms, already_exists = await panel_call(
@@ -1045,11 +1041,7 @@ async def send_premium_get_or_sync(target_message: types.Message, tg_id: int):
 
     if already_exists:
         await target_message.answer(
-            "🔄 **Премиум-профиль уже существует — подписка актуализирована!**\n"
-            f"Чтобы продлить на **+{PREMIUM_RENEW_DAYS} дней**, нажмите **«🔄 Продлить премиум (+30 дней)»**.\n\n"
-            f"⏳ **Действует до:** `{format_expiry_human(expiry_ms)}`\n"
-            f"🔗 **Ссылка:** `{sub_link}`\n\n"
-            f"{TERMS_NOTICE}",
+            T.SEND_PREMIUM_GET_OR_SYNC_ANSWER_3.format(PREMIUM_RENEW_DAYS, format_expiry_human(expiry_ms), sub_link, TERMS_NOTICE),
             parse_mode="Markdown",
         )
         return
@@ -1058,13 +1050,7 @@ async def send_premium_get_or_sync(target_message: types.Message, tg_id: int):
     await target_message.answer_photo(
         photo=photo,
         caption=(
-            f"💎 **Ваш бесплатный премиум-доступ на {PREMIUM_INITIAL_DAYS} дня создан!**\n\n"
-            "📦 **Лимит трафика:** 1 ТБ\n"
-            f"⏳ **Действует до:** `{format_expiry_human(expiry_ms)}`\n"
-            f"📱 **Устройства:** До {PREMIUM_LIMIT_IP} IP одновременно\n\n"
-            "🔗 **Ваша премиум-ссылка на подписку:**\n"
-            f"`{sub_link}`\n\n"
-            f"{TERMS_NOTICE}"
+            T.SEND_PREMIUM_GET_OR_SYNC_ANSWER_PHOTO.format(PREMIUM_INITIAL_DAYS, format_expiry_human(expiry_ms), PREMIUM_LIMIT_IP, sub_link, TERMS_NOTICE)
         ),
         parse_mode="Markdown",
     )
@@ -1074,9 +1060,7 @@ async def send_renew_result(message, result):
     sub_uuid, email, expiry, total = result
     link = f"{XUI_PUBLIC_URL}/pablodirov/{sub_uuid}"
     await message.answer_photo(photo=build_qr_photo(link), caption=(
-        f"✅ Премиум активирован / продлён на {PREMIUM_RENEW_DAYS} дней!\n"
-        f"Общий лимит: {format_bytes(total) if total else 'Безлимит'}\nДо: {format_expiry_human(expiry)}\n"
-        f"Ссылка: `{link}`\n{TERMS_NOTICE}"), parse_mode="Markdown")
+        T.SEND_RENEW_RESULT_ANSWER_PHOTO.format(PREMIUM_RENEW_DAYS, format_bytes(total) if total else 'Безлимит', format_expiry_human(expiry), link, TERMS_NOTICE)), parse_mode="Markdown")
 
 # Подписанный счёт: привязка к пользователю, цене и сроку действия.
 def make_payload(tg_id):
@@ -1098,14 +1082,14 @@ def valid_payment(payload, tg_id, currency, amount, checkout=False):
 
 async def trigger_premium_renew_action(target_message, tg_id):
     if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
-        await target_message.answer("Оформление доступа ограничено. Используйте контакты поддержки.")
+        await target_message.answer(T.TRIGGER_PREMIUM_RENEW_ACTION_ANSWER)
         return
     if not RENEW_REQUIRES_STARS:
         async with user_locks[tg_id]:
             if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
                 return
             if unresolved(tg_id):
-                await target_message.answer("Предыдущий платёж требует проверки. /paysupport")
+                await target_message.answer(T.TRIGGER_PREMIUM_RENEW_ACTION_ANSWER_2)
                 return
             result = await panel_call(audited_operation, xui.renew_user_premium, tg_id, "free renewal", None)
         await send_renew_result(target_message, result)
@@ -1113,7 +1097,7 @@ async def trigger_premium_renew_action(target_message, tg_id):
     await target_message.answer_invoice(
         title="Премиум на 30 дней", description="Создание или продление подписки на 30 дней, 1 ТБ плюс остаток.",
         payload=make_payload(tg_id), currency="XTR", provider_token="",
-        prices=[LabeledPrice(label="30 дней", amount=STARS_RENEW_PRICE)])
+        prices=[LabeledPrice(label=T.TRIGGER_PREMIUM_RENEW_ACTION_LABELEDPRICE, amount=STARS_RENEW_PRICE)])
 
 @dp.pre_checkout_query()
 async def on_pre_checkout_query(query):
@@ -1136,20 +1120,20 @@ async def on_successful_payment(message):
     charge = p.telegram_payment_charge_id
     async with user_locks[uid]:
         if not charge:
-            await message.answer("Не удалось идентифицировать платёж. Обратитесь в /paysupport.")
+            await message.answer(T.ON_SUCCESSFUL_PAYMENT_ANSWER)
             return
         old = payment_store.records.get(charge)
         if old:
-            await message.answer(("Платёж уже учтён." if old["status"] == "completed" else "Платёж уже зарегистрирован. Статус: " + old["status"]) + f"\nID платежа: {charge}\n/mypayments — история платежей")
+            await message.answer((T.ON_SUCCESSFUL_PAYMENT_ANSWER_2 if old["status"] == "completed" else T.ON_SUCCESSFUL_PAYMENT_ANSWER_3 + old["status"]) + T.ON_SUCCESSFUL_PAYMENT_ANSWER_4.format(charge))
             return
         record = {"tg_id": uid, "username": message.from_user.username, "amount": p.total_amount, "payload": p.invoice_payload, "currency": p.currency, "time": int(time.time()), "status": "review"}
         try:
             payment_store.put(charge, record)
             if not valid_payment(p.invoice_payload, uid, p.currency, p.total_amount):
-                await message.answer(f"Платёж требует проверки. /paysupport. ID: {charge}")
+                await message.answer(T.ON_SUCCESSFUL_PAYMENT_ANSWER_5.format(charge))
                 return
             if blocked(uid, "vpn") or blocked(uid, "bot"):
-                await message.answer(f"Оплата получена и требует ручной проверки. /paysupport. ID: {charge}")
+                await message.answer(T.ON_SUCCESSFUL_PAYMENT_ANSWER_6.format(charge))
                 if SUPPORT_ADMIN_ID:
                     try:
                         await bot.send_message(SUPPORT_ADMIN_ID, f"Платёж заблокированного пользователя {uid}: {charge}. Требуется ручная проверка или возврат.")
@@ -1173,22 +1157,22 @@ async def on_successful_payment(message):
                     await bot.send_message(SUPPORT_ADMIN_ID, f"Платёж {charge}, пользователь {uid}: требуется ручная проверка панели и журнала.")
                 except TelegramAPIError:
                     logging.warning("Payment review notification failed")
-            await message.answer(f"Оплата получена, но активация требует проверки. /paysupport. ID: {charge}")
+            await message.answer(T.ON_SUCCESSFUL_PAYMENT_ANSWER_7.format(charge))
             return
     # Ошибка доставки QR не должна приводить к повторному продлению.
-    await message.answer(f"Оплата подтверждена: {p.total_amount} Stars.\nID платежа: {charge}\nИстория: /mypayments\nДля запроса возврата: /paysupport")
+    await message.answer(T.ON_SUCCESSFUL_PAYMENT_ANSWER_8.format(p.total_amount, charge))
     await send_renew_result(message, result)
 
 
 async def send_manual_pdf(target_message: types.Message):
     if not os.path.isfile(MANUAL_FILE_PATH):
-        await target_message.answer("❌ Файл руководства не найден на сервере.")
+        await target_message.answer(T.SEND_MANUAL_PDF_ANSWER)
         return
 
     doc = FSInputFile(MANUAL_FILE_PATH, filename="Manual.pdf")
     await target_message.answer_document(
         document=doc,
-        caption=f"📘 **Руководство пользования сетью**\n\n{TERMS_NOTICE}",
+        caption=T.SEND_MANUAL_PDF_ANSWER_DOCUMENT.format(TERMS_NOTICE),
         parse_mode="Markdown",
     )
 
@@ -1197,13 +1181,11 @@ async def send_manual_pdf(target_message: types.Message):
 async def cmd_start(message: types.Message):
     support_sessions.pop(message.from_user.id, None)
     await message.answer(
-        f"Привет, {message.from_user.first_name}!\n\n"
-        f"{TERMS_NOTICE}"
-        "Выберите нужный раздел в меню:",
+        T.CMD_START_ANSWER.format(message.from_user.first_name, TERMS_NOTICE),
         reply_markup=get_main_reply_keyboard(),
     )
     await message.answer(
-        "Быстрые действия:",
+        T.CMD_START_ANSWER_2,
         reply_markup=get_start_inline_keyboard(),
     )
 
@@ -1216,7 +1198,7 @@ async def reply_my_sub(message: types.Message):
         await message.answer(summary, parse_mode="Markdown")
     except Exception as e:
         logging.error("Ошибка получения сводки подписки")
-        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer(T.PANEL_REQUEST_ERROR)
 
 
 @dp.message(F.text == "ℹ️ Инфо")
@@ -1231,7 +1213,7 @@ async def reply_contacts(message: types.Message):
 
 @dp.message(F.text == "🎁 Промо-доступ")
 async def reply_promo(message: types.Message):
-    wait_msg = await message.answer("Обновляем промо-доступ...")
+    wait_msg = await message.answer(T.REPLY_PROMO_ANSWER)
     try:
         await send_promo_access(message, message.from_user.id)
     except Exception as e:
@@ -1241,19 +1223,19 @@ async def reply_promo(message: types.Message):
         ": " + str(e) if type(e) is RuntimeError else ""
     )
 )
-        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer(T.PANEL_REQUEST_ERROR)
     finally:
         await wait_msg.delete()
 
 
 @dp.message(F.text == "💎 Получить премиум")
 async def reply_premium_get(message: types.Message):
-    wait_msg = await message.answer(f"Проверяем / создаём премиум-доступ на {PREMIUM_INITIAL_DAYS} дня...")
+    wait_msg = await message.answer(T.REPLY_PREMIUM_GET_ANSWER.format(PREMIUM_INITIAL_DAYS))
     try:
         await send_premium_get_or_sync(message, message.from_user.id)
     except Exception as e:
         logging.error("Ошибка получения/синхронизации премиум-клиента")
-        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer(T.PANEL_REQUEST_ERROR)
     finally:
         await wait_msg.delete()
 
@@ -1264,7 +1246,7 @@ async def reply_premium_renew(message: types.Message):
         await trigger_premium_renew_action(message, tg_id=message.from_user.id)
     except Exception as e:
         logging.error("Ошибка продления премиума")
-        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer(T.PAYMENT_ACTION_ERROR)
 
 
 @dp.message(F.text == "🌐 DNS-туннель (free)")
@@ -1278,19 +1260,19 @@ async def reply_manual(message: types.Message):
         await send_manual_pdf(message)
     except Exception as e:
         logging.error("Ошибка отправки руководства")
-        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer(T.MANUAL_ERROR)
 
 
 # --- Обработчики inline-кнопок ---
 @dp.callback_query(F.data == "my_sub")
 async def cb_my_sub(callback: types.CallbackQuery):
-    await callback.answer("Загружаем данные подписки...")
+    await callback.answer(T.CB_MY_SUB_ANSWER)
     try:
         summary = await panel_call(xui.get_user_subscriptions_summary, callback.from_user.id)
         await callback.message.answer(summary, parse_mode="Markdown")
     except Exception as e:
         logging.error("Ошибка получения сводки подписки")
-        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer(T.PANEL_REQUEST_ERROR)
 
 
 @dp.callback_query(F.data == "show_info")
@@ -1307,32 +1289,32 @@ async def cb_show_contacts(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "get_promo")
 async def cb_promo(callback: types.CallbackQuery):
-    await callback.answer("Обновляем промо...")
+    await callback.answer(T.CB_PROMO_ANSWER)
     try:
         await send_promo_access(callback.message, callback.from_user.id)
     except Exception as e:
         logging.exception("Ошибка создания промо-клиента")
-        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer(T.PANEL_REQUEST_ERROR)
 
 
 @dp.callback_query(F.data == "get_premium")
 async def cb_premium_get(callback: types.CallbackQuery):
-    await callback.answer("Проверяем премиум...")
+    await callback.answer(T.CB_PREMIUM_GET_ANSWER)
     try:
         await send_premium_get_or_sync(callback.message, callback.from_user.id)
     except Exception as e:
         logging.error("Ошибка получения/синхронизации премиум-клиента")
-        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer(T.PANEL_REQUEST_ERROR)
 
 
 @dp.callback_query(F.data == "renew_premium_1m")
 async def cb_premium_renew(callback: types.CallbackQuery):
-    await callback.answer("Обрабатываем продление...")
+    await callback.answer(T.CB_PREMIUM_RENEW_ANSWER)
     try:
         await trigger_premium_renew_action(callback.message, tg_id=callback.from_user.id)
     except Exception as e:
         logging.error("Ошибка продления премиума")
-        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer(T.PAYMENT_ACTION_ERROR)
 
 
 @dp.callback_query(F.data == "get_dns_tunnel")
@@ -1343,12 +1325,12 @@ async def cb_dns_tunnel(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "get_manual")
 async def cb_manual(callback: types.CallbackQuery):
-    await callback.answer("Отправляем руководство...")
+    await callback.answer(T.CB_MANUAL_ANSWER)
     try:
         await send_manual_pdf(callback.message)
     except Exception as e:
         logging.error("Ошибка отправки руководства")
-        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer(T.MANUAL_ERROR)
 
 
 # ==================== ПОДДЕРЖКА ====================
@@ -1366,25 +1348,25 @@ def support_tag(uid):
 
 
 def support_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✖ Завершить обращение", callback_data="support_close")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.SUPPORT_KEYBOARD_INLINEKEYBOARDBUTTON, callback_data="support_close")]])
 
 
 async def support_open(message, uid):
     if blocked(uid, "mute"):
-        await message.answer("Отправка сообщений в поддержку ограничена. Используйте контакты.")
+        await message.answer(T.SUPPORT_OPEN_ANSWER)
         return
     if not SUPPORT_ADMIN_ID or uid == SUPPORT_ADMIN_ID:
-        await message.answer("Для связи используйте контакты в разделе поддержки.")
+        await message.answer(T.SUPPORT_OPEN_ANSWER_2)
         return
     now = time.monotonic()
     for key, expiry in list(support_sessions.items()):
         if expiry <= now:
             support_sessions.pop(key, None)
     if len(support_sessions) >= 5000 and uid not in support_sessions:
-        await message.answer("Поддержка сейчас загружена. Попробуйте чуть позже.")
+        await message.answer(T.SUPPORT_OPEN_ANSWER_3)
         return
     support_sessions[uid] = now + 1800
-    await message.answer("✉️ Опишите проблему и приложите скриншоты, если нужно. Каждое сообщение отправляется администратору. Не присылайте пароли, QR-коды и ссылки подписок.\n\nДля выхода нажмите кнопку ниже или /cancel. Режим действует 30 минут.", reply_markup=support_keyboard())
+    await message.answer(T.SUPPORT_OPEN_ANSWER_4, reply_markup=support_keyboard())
 
 
 @dp.callback_query(F.data == "support_open")
@@ -1395,7 +1377,7 @@ async def support_open_callback(callback):
 
 @dp.message(Command("myid"))
 async def support_myid(message):
-    await message.answer(f"Ваш Telegram ID: {message.from_user.id}")
+    await message.answer(T.SUPPORT_MYID_ANSWER.format(message.from_user.id))
 
 
 @dp.message(Command("support"))
@@ -1407,13 +1389,13 @@ async def support_open_command(message):
 async def support_close_callback(callback):
     support_sessions.pop(callback.from_user.id, None)
     await callback.answer()
-    await callback.message.answer("Режим отправки сообщений завершён. Ответ администратора всё равно придёт сюда.", reply_markup=get_main_reply_keyboard())
+    await callback.message.answer(T.SUPPORT_CLOSE_CALLBACK_ANSWER, reply_markup=get_main_reply_keyboard())
 
 
 @dp.message(Command("cancel"))
 async def support_cancel(message):
     support_sessions.pop(message.from_user.id, None)
-    await message.answer("Режим отправки сообщений завершён.", reply_markup=get_main_reply_keyboard())
+    await message.answer(T.SUPPORT_CANCEL_ANSWER, reply_markup=get_main_reply_keyboard())
 
 
 def support_media_ok(message):
@@ -1447,7 +1429,7 @@ def blocked(uid, kind):
 
 def moderation_keyboard(uid):
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=("Снять " if blocked(uid, kind) else "") + label,
+        InlineKeyboardButton(text=(T.MODERATION_KEYBOARD_INLINEKEYBOARDBUTTON if blocked(uid, kind) else "") + label,
                              callback_data=f"mod:{kind}:{uid}:{int(not blocked(uid, kind))}")
     ] for kind, label in (("bot", "🚫 Бан бота"), ("mute", "🔇 Мут"), ("vpn", "⛔ Бан VPN"))])
 
@@ -1462,15 +1444,15 @@ class ModerationMiddleware(BaseMiddleware):
         action = getattr(event, "data", None) or getattr(event, "text", None) or ""
         if blocked(uid, "bot") and action not in ("/mypayments", "/paysupport", "pay_help", "show_contacts", "📬 Контакты"):
             if isinstance(event, types.CallbackQuery):
-                await event.answer("Доступ к боту ограничен.")
+                await event.answer(T.BOT_BAN_NOTICE)
             elif action == "/start":
-                await event.answer("Доступ к боту ограничен. " + CONTACT_EMAIL)
+                await event.answer(T.BOT_BAN_CONTACT + CONTACT_EMAIL)
             return
         if blocked(uid, "vpn") and action in {"get_promo", "get_premium", "renew_premium_1m", "🎁 Промо-доступ", "💎 Получить премиум", "🔄 Продлить премиум (+30 дней)"}:
             if isinstance(event, types.CallbackQuery):
-                await event.answer("Оформление доступа ограничено.")
+                await event.answer(T.VPN_BAN_NOTICE)
             else:
-                await event.answer("Оформление доступа ограничено.")
+                await event.answer(T.VPN_BAN_NOTICE)
             return
         return await handler(event, data)
 
@@ -1580,17 +1562,17 @@ async def moderation_command(message):
         for i in range(0, len(rows), 50):
             await message.answer("\n".join(rows[i:i+50]))
         if not rows:
-            await message.answer("Список пуст.")
+            await message.answer(T.MODERATION_COMMAND_ANSWER)
         return
     if len(parts) != 2 or not parts[1].isdigit() or len(parts[1]) > 16:
-        await message.answer(f"Использование: /{cmd} Telegram_ID")
+        await message.answer(T.MODERATION_COMMAND_ANSWER_2.format(cmd))
         return
     kind = {"ban":"bot", "unban":"bot", "mute":"mute", "unmute":"mute", "banvpn":"vpn", "unbanvpn":"vpn"}[cmd]
     try:
         await message.answer(await moderate(int(parts[1]), kind, not cmd.startswith("un")))
     except Exception:
         logging.warning("Moderation command failed")
-        await message.answer("Не удалось выполнить операцию. Проверьте журнал и панель.")
+        await message.answer(T.MODERATION_COMMAND_ANSWER_3)
 
 
 @dp.callback_query(F.data.startswith("mod:"))
@@ -1608,7 +1590,7 @@ async def moderation_callback(callback):
         await callback.message.edit_reply_markup(reply_markup=moderation_keyboard(int(uid)))
     except Exception:
         logging.warning("Moderation callback failed")
-        await callback.message.answer("Не удалось выполнить операцию. Проверьте панель.")
+        await callback.message.answer(T.MODERATION_CALLBACK_ANSWER)
 
 
 dp.message.outer_middleware(ModerationMiddleware())
@@ -1642,7 +1624,7 @@ def user_page_keyboard(cmd, page, pages, mode='all'):
     if page < pages:
         buttons.append(InlineKeyboardButton(text='▶', callback_data=f'admpage:{cmd}:{page+1}:{mode}'))
     rows = [buttons] if buttons else []
-    rows.append([InlineKeyboardButton(text='Админка', callback_data='adm:admin')])
+    rows.append([InlineKeyboardButton(text=T.USER_PAGE_KEYBOARD_INLINEKEYBOARDBUTTON, callback_data='adm:admin')])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1657,11 +1639,11 @@ async def admin_overview(message, cmd, args):
     if args: page = int(args[0])
     if cmd == 'changes':
         try: await panel_call(audit_scan)
-        except Exception: await message.answer('Панель недоступна; сохранённая история.')
+        except Exception: await message.answer(T.ADMIN_OVERVIEW_ANSWER)
         events = [(uid,e) for uid, es in audit_store.records.get('events',{}).items() for e in es if mode=='all' or e.get('source','').startswith(mode)]
         events.sort(key=lambda pair: pair[1].get('time',0), reverse=True)
         size=5; pages=max(1,(len(events)+size-1)//size); page=min(page,pages)
-        await message.answer(f'Общая история: {len(events)} событий | {page}/{pages} | {mode}', reply_markup=user_page_keyboard(cmd,page,pages,mode))
+        await message.answer(T.ADMIN_OVERVIEW_ANSWER_2.format(len(events), page, pages, mode), reply_markup=user_page_keyboard(cmd,page,pages,mode))
         for uid,e in events[(page-1)*size:page*size]:
             before,after=e['before'],e['after']
             text=f"{audit_date(e['time'])} | {user_label(uid)} | {e['profile']} | {e['source']}\nДо: {audit_state(before)}\nПосле: {audit_state(after)}"
@@ -1675,10 +1657,10 @@ async def admin_overview(message, cmd, args):
     if cmd=='stats':
         promo=sum('tg' in u for u in users.values()); prem=sum('prem' in u for u in users.values()); exp=sum(expired(u) for u in users.values())
         payments=list(payment_store.records.values())
-        await message.answer(f'📊 VPN-статистика\nУникальных пользователей: {len(users)}\nПромо: {promo}\nПремиум: {prem}\nОба профиля: {promo+prem-len(users)}\nПремиум с истёкшим сроком во всех инбаундах: {exp}\nПремиум с хотя бы одним неистёкшим/бессрочным профилем: {prem-exp}\nVPN-баны среди текущих пользователей: {sum(blocked(int(uid),"vpn") for uid in users)}\nИзвестные @ники: {sum(bool(identity_store.records.get(uid,{}).get("username")) for uid in users)}\nИнбаунды панели: {len(ibs)}\nПлатежи: {len(payments)}\nЗавершены: {sum(r.get("status")=="completed" for r in payments)}\nВозвращены: {sum(r.get("status")=="refunded" for r in payments)}\nОжидают проверки: {sum(r.get("status") not in ("completed","refunded") for r in payments)}\nСрок не гарантирует доступ: лимит или enable могут ограничивать подключение.', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='👥 Пользователи',callback_data='adm:users'),InlineKeyboardButton(text='📜 Все изменения',callback_data='adm:changes')]])); return
+        await message.answer(T.ADMIN_OVERVIEW_ANSWER_3.format(len(users), promo, prem, promo + prem - len(users), exp, prem - exp, sum((blocked(int(uid), 'vpn') for uid in users)), sum((bool(identity_store.records.get(uid, {}).get('username')) for uid in users)), len(ibs), len(payments), sum((r.get('status') == 'completed' for r in payments)), sum((r.get('status') == 'refunded' for r in payments)), sum((r.get('status') not in ('completed', 'refunded') for r in payments))), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.ADMIN_OVERVIEW_INLINEKEYBOARDBUTTON,callback_data='adm:users'),InlineKeyboardButton(text=T.ADMIN_OVERVIEW_INLINEKEYBOARDBUTTON_2,callback_data='adm:changes')]])); return
     selected=[(uid,u) for uid,u in users.items() if mode=='all' or (mode=='promo' and 'tg' in u) or (mode=='premium' and 'prem' in u) or (mode=='expired' and expired(u))]
     selected.sort(key=lambda pair:int(pair[0])); size=8; pages=max(1,(len(selected)+size-1)//size); page=min(page,pages)
-    await message.answer(f'👥 VPN-пользователи: {len(selected)} | {page}/{pages} | {mode}\nНики из локального журнала; расход по инбаундам без суммирования.',reply_markup=user_page_keyboard(cmd,page,pages,mode))
+    await message.answer(T.ADMIN_OVERVIEW_ANSWER_4.format(len(selected), page, pages, mode),reply_markup=user_page_keyboard(cmd,page,pages,mode))
     for uid,u in selected[(page-1)*size:page*size]:
         lines=[user_label(uid)]
         for kind, label in [('tg','Промо'),('prem','Премиум')]:
@@ -1686,10 +1668,11 @@ async def admin_overview(message, cmd, args):
         if blocked(int(uid),'vpn'): lines.append('VPN-бан в боте')
         text='\n'.join(lines)
         for i in range(0,len(text),3500): await message.answer(text[i:i+3500])
-        await message.answer(f'Действия: {uid}',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Профиль',callback_data=f'admuser:userinfo:{uid}'),InlineKeyboardButton(text='История',callback_data=f'admuser:history:{uid}')]]))
+        await message.answer(T.ADMIN_OVERVIEW_ANSWER_5.format(uid),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=T.ADMIN_OVERVIEW_INLINEKEYBOARDBUTTON_3,callback_data=f'admuser:userinfo:{uid}'),InlineKeyboardButton(text=T.ADMIN_OVERVIEW_INLINEKEYBOARDBUTTON_4,callback_data=f'admuser:history:{uid}')]]))
 
 
 ADMIN_HELP = {
+    'broadcast': '/broadcast TEXT — рассылка с подтверждением',
     'changes': '/changes [all|panel|payment|grant] [PAGE] — общая история',
     'users': '/users [all|promo|premium|expired] [PAGE] — список VPN-пользователей',
     'payment': '/payment CHARGE_ID — детали платежа', 'history': '/history ID — история подписок',
@@ -1705,10 +1688,12 @@ ADMIN_HELP = {
 
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data='adm:'+cmd) for label,cmd in row] for row in [
-        [('💳 Платежи','payments'),('⏳ Ожидают','pending')], [('🧾 Платёж','payment'),('📜 История','history')], [('👤 Клиент','userinfo'),('➕ Начислить','grant')],
-        [('📅 Дни','grantdays'),('💾 Трафик','grantgb')], [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('👥 Пользователи','users'),('📜 Все изменения','changes')], [('📖 Все команды','help')]]])
+        [(T.ADMIN_BUTTON_PAYMENTS,'payments'),(T.ADMIN_BUTTON_PENDING,'pending')], [(T.ADMIN_BUTTON_PAYMENT,'payment'),(T.ADMIN_BUTTON_HISTORY,'history')], [(T.ADMIN_BUTTON_USERINFO,'userinfo'),(T.ADMIN_BUTTON_GRANT,'grant')],
+        [(T.ADMIN_BUTTON_RECONCILE,'reconcile'),(T.ADMIN_BUTTON_REFUND,'refund')], [(T.ADMIN_BUTTON_STATS,'stats'),(T.ADMIN_BUTTON_BANLIST,'banlist')], [(T.ADMIN_BUTTON_USERS,'users'),(T.ADMIN_BUTTON_CHANGES,'changes')], [(T.ADMIN_BUTTON_BROADCAST,'broadcast'),(T.ADMIN_BUTTON_HELP,'help')]]])
 
 async def admin_run(message, cmd, args):
+    if cmd == 'broadcast':
+        await message.answer(T.BROADCAST_HELP); return
     if cmd in ('changes','users','stats'):
         await admin_overview(message,cmd,args); return
     if cmd in ('grantdays', 'grantgb'):
@@ -1718,7 +1703,7 @@ async def admin_run(message, cmd, args):
         cmd = 'grant'
 
     if cmd in ('admin','help'):
-        await message.answer('Панель администратора\n\n'+'\n'.join(ADMIN_HELP.values()), reply_markup=admin_keyboard()); return
+        await message.answer(T.ADMIN_RUN_ANSWER+'\n'.join(ADMIN_HELP.values()), reply_markup=admin_keyboard()); return
     if cmd == 'payment':
         if len(args)!=1: await message.answer(ADMIN_HELP[cmd]); return
         await send_payment_detail(message,args[0]); return
@@ -1726,9 +1711,9 @@ async def admin_run(message, cmd, args):
         if len(args)!=1 or not args[0].isdigit(): await message.answer(ADMIN_HELP[cmd]); return
         uid = int(args[0])
         try: await panel_call(audit_scan)
-        except Exception: await message.answer('Панель недоступна; показана сохранённая история.')
+        except Exception: await message.answer(T.ADMIN_RUN_ANSWER_2)
         rows = audit_store.records.get('events',{}).get(str(uid),[])
-        await message.answer(f'История {user_label(uid)}: {len(rows)} событий; последние 15. Изменения панели — время обнаружения.')
+        await message.answer(T.ADMIN_RUN_ANSWER_3.format(user_label(uid), len(rows)))
         for event in reversed(rows[-15:]):
             before, after = event['before'], event['after']
             text = f"{audit_date(event['time'])} | {event['profile']} | {event['source']}\nДо: {audit_state(before)}\nПосле: {audit_state(after)}"
@@ -1740,31 +1725,31 @@ async def admin_run(message, cmd, args):
         rows = [(k,r) for k,r in payment_store.records.items() if cmd=='payments' or r.get('status') not in ('completed','refunded')]
         for k,r in reversed(rows[-15:]):
             await message.answer(f"{k}\nUID: {user_label(r.get('tg_id','?'))} | {r.get('amount','?')} Stars | {r.get('status','?')}\n{audit_date(r.get('time'))}", reply_markup=payment_keyboard(k))
-        if not rows: await message.answer('Нет записей.')
+        if not rows: await message.answer(T.ADMIN_RUN_ANSWER_4)
         return
     if cmd in ('reconcile','refund'):
         if not args: await message.answer(ADMIN_HELP[cmd]); return
         charge = args[0]; rec = payment_store.records.get(charge)
-        if not rec or not rec.get('tg_id'): await message.answer('Нет записи с ID пользователя.'); return
+        if not rec or not rec.get('tg_id'): await message.answer(T.ADMIN_RUN_ANSWER_5); return
         uid = rec['tg_id']
         async with user_locks[uid]:
             rec = payment_store.records[charge]
             if cmd == 'refund':
                 if args[1:] != ['confirm']: await message.answer(ADMIN_HELP[cmd]); return
-                if rec.get('status') in ('refunded','refund_pending'): await message.answer('Возврат уже выполнен или требует ручной сверки.'); return
-                if rec.get('currency','XTR') != 'XTR': await message.answer('Не Stars.'); return
+                if rec.get('status') in ('refunded','refund_pending'): await message.answer(T.ADMIN_RUN_ANSWER_6); return
+                if rec.get('currency','XTR') != 'XTR': await message.answer(T.ADMIN_RUN_ANSWER_7); return
                 payment_store.put(charge,{**rec,'status':'refund_pending','previous_status':rec.get('status')})
                 await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
                 payment_store.put(charge,{**rec,'status':'refunded'})
-                await message.answer('Stars возвращены. VPN-доступ не изменён.'); return
-            if rec.get('status') not in ('processing','review'): await message.answer('Статус не допускает сверку.'); return
+                await message.answer(T.ADMIN_RUN_ANSWER_8); return
+            if rec.get('status') not in ('processing','review'): await message.answer(T.ADMIN_RUN_ANSWER_9); return
             plan = rec.get('plan')
-            if not plan: await message.answer('Нет сохранённого плана. Нужна ручная проверка.'); return
+            if not plan: await message.answer(T.ADMIN_RUN_ANSWER_10); return
             ibs = await panel_call(xui.get_all_inbounds)
             entries = [(int(ib['id']),c) for ib in ibs for c in xui._parse_clients(ib) if c.get('email') == f'prem_{uid}']
             if set(plan['ids']) <= {i for i,c in entries} and all(str(c.get('id'))==plan['id'] and (c.get('subId') or plan['id'])==plan['subId'] and int(c.get('expiryTime',-1))==plan['expiry'] and int(c.get('totalGB',-1))==plan['total'] for i,c in entries):
-                payment_store.put(charge,{**rec,'status':'completed','after':audit_profiles(ibs, True).get(f'prem_{uid}', []),'verified_at':int(time.time()),'reconciled':True}); await message.answer('Начисление подтверждено. Повторного продления нет.')
-            else: await message.answer('План не совпадает с панелью. Автоматически ничего не начислено.')
+                payment_store.put(charge,{**rec,'status':'completed','after':audit_profiles(ibs, True).get(f'prem_{uid}', []),'verified_at':int(time.time()),'reconciled':True}); await message.answer(T.ADMIN_RUN_ANSWER_11)
+            else: await message.answer(T.ADMIN_RUN_ANSWER_12)
         return
     if cmd in ('userinfo','grant'):
         if not args or not args[0].isdigit() or len(args[0])>16 or int(args[0])<=0: await message.answer(ADMIN_HELP[cmd]); return
@@ -1780,16 +1765,16 @@ async def admin_run(message, cmd, args):
             await message.answer('\n'.join(lines)[:3900],reply_markup=moderation_keyboard(uid)); return
         if len(args)!=3 or not all(a.isdigit() and len(a)<=7 for a in args[1:]): await message.answer(ADMIN_HELP[cmd]); return
         days,gb=map(int,args[1:]);
-        if not (0<=days<=3650 and 0<=gb<=100000 and (days or gb)): await message.answer('Допустимо 0–3650 дней, 0–100000 GiB; хотя бы одно значение больше нуля.'); return
+        if not (0<=days<=3650 and 0<=gb<=100000 and (days or gb)): await message.answer(T.ADMIN_RUN_ANSWER_13); return
         async with user_locks[uid]:
-            if blocked(uid,'vpn') or unresolved(uid): await message.answer('VPN заблокирован или есть незавершённый платёж.'); return
+            if blocked(uid,'vpn') or unresolved(uid): await message.answer(T.ADMIN_RUN_ANSWER_14); return
             if not days or not gb:
                 ibs = await panel_call(xui.get_all_inbounds)
                 if not any(c.get('email') == f'prem_{uid}' for ib in ibs for c in xui._parse_clients(ib)):
-                    await message.answer('Для нового клиента укажите и дни, и трафик.'); return
+                    await message.answer(T.ADMIN_RUN_ANSWER_15); return
             result=await panel_call(audited_operation,xui.renew_user_premium,uid,"grant",None,days,gb*1024**3)
             trial_store.put(str(uid),{'status':'used'})
-        await message.answer(f'Начислено: {user_label(uid)}, до {format_expiry_human(result[2])}, лимит {format_bytes(result[3]) if result[3] else "Безлимит"}.'); return
+        await message.answer(T.ADMIN_RUN_ANSWER_16.format(user_label(uid), format_expiry_human(result[2]), format_bytes(result[3]) if result[3] else 'Безлимит')); return
     await message.answer(ADMIN_HELP.get(cmd,'Используйте /admin'))
 
 @dp.message(Command('admin','changes','users','payment','history','payments','pending','reconcile','refund','userinfo','grant','grantdays','grantgb','stats'))
@@ -1799,7 +1784,7 @@ async def admin_command(message):
     try: await admin_run(message,cmd,parts[1:])
     except Exception as e:
         logging.warning('Admin operation %s failed: %s',cmd,type(e).__name__)
-        await message.answer('Операция не подтверждена. Проверьте журнал и панель перед повтором.')
+        await message.answer(T.ADMIN_COMMAND_ANSWER)
 
 @dp.callback_query(F.data.startswith('paydetail:'))
 async def payment_detail_callback(callback):
@@ -1821,7 +1806,7 @@ async def admin_overview_callback(callback):
             await admin_run(callback.message,parts[1],[parts[2]])
     except Exception:
         logging.exception('Admin overview failed')
-        await callback.message.answer('Не удалось получить данные.')
+        await callback.message.answer(T.ADMIN_OVERVIEW_CALLBACK_ANSWER)
 
 @dp.callback_query(F.data.startswith('adm:'))
 async def admin_callback(callback):
@@ -1832,28 +1817,91 @@ async def admin_callback(callback):
         if cmd=='banlist':
             rows=[f"{user_label(uid)}: "+', '.join(k for k in ('bot','mute','vpn') if r.get(k)) for uid,r in ban_store.records.items() if any(r.get(k) for k in ('bot','mute','vpn'))]
             for i in range(0,len(rows),50): await callback.message.answer('\n'.join(rows[i:i+50]))
-            if not rows: await callback.message.answer('Список пуст.')
+            if not rows: await callback.message.answer(T.ADMIN_CALLBACK_ANSWER)
         else: await admin_run(callback.message,cmd,[])
     except Exception as e:
         logging.warning('Admin menu failed: %s',type(e).__name__)
-        await callback.message.answer('Не удалось выполнить запрос.')
+        await callback.message.answer(T.ADMIN_CALLBACK_ANSWER_2)
+
+# ==================== РАССЫЛКА ====================
+broadcast_draft = None
+broadcast_running = False
+
+@dp.message(Command("broadcast"))
+async def broadcast_command(message):
+    global broadcast_draft
+    if message.from_user.id != SUPPORT_ADMIN_ID or message.chat.type != "private":
+        return
+    if broadcast_running:
+        await message.answer(T.BROADCAST_BUSY); return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) != 2 or not parts[1].strip():
+        await message.answer(T.BROADCAST_HELP); return
+    body = parts[1].strip()
+    if len(body.encode("utf-16-le")) // 2 > 4096:
+        await message.answer(T.BROADCAST_TOO_LONG); return
+    recipients = tuple(sorted({int(k) for k in identity_store.records if str(k).isdigit() and 0 < int(k) != SUPPORT_ADMIN_ID}))
+    token = uuid.uuid4().hex
+    broadcast_draft = (token, body, recipients, time.monotonic() + 600)
+    await message.answer(body, parse_mode=None)
+    await message.answer(T.BROADCAST_PREVIEW.format(len(recipients)), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=T.BROADCAST_CONFIRM, callback_data="broadcast:yes:"+token),
+        InlineKeyboardButton(text=T.BROADCAST_CANCEL, callback_data="broadcast:no:"+token)]]))
+
+@dp.callback_query(F.data.startswith("broadcast:"))
+async def broadcast_callback(callback):
+    global broadcast_draft, broadcast_running
+    if callback.from_user.id != SUPPORT_ADMIN_ID or not callback.message or callback.message.chat.type != "private":
+        await callback.answer(); return
+    parts = callback.data.split(":")
+    draft = broadcast_draft
+    if len(parts) != 3 or not draft or parts[2] != draft[0] or time.monotonic() > draft[3] or broadcast_running:
+        await callback.answer(T.BROADCAST_EXPIRED); return
+    broadcast_draft = None
+    if parts[1] != "yes":
+        await callback.answer(T.BROADCAST_CANCELLED); return
+    broadcast_running = True
+    sent = skipped = failed = 0
+    try:
+        await callback.answer()
+        await callback.message.answer(T.BROADCAST_STARTED.format(len(draft[2])))
+        for uid in draft[2]:
+            try:
+                for attempt in range(3):
+                    try:
+                        await bot.send_message(uid, draft[1], parse_mode=None)
+                        sent += 1
+                        break
+                    except TelegramRetryAfter as exc:
+                        if attempt == 2: raise
+                        await asyncio.sleep(exc.retry_after + 1)
+            except TelegramForbiddenError:
+                skipped += 1
+            except Exception as exc:
+                failed += 1
+                logging.warning("Broadcast delivery failed uid=%s: %s", uid, type(exc).__name__)
+            await asyncio.sleep(0.1)
+        await callback.message.answer(T.BROADCAST_RESULT.format(sent, skipped, failed))
+    finally:
+        broadcast_running = False
+
 
 @dp.message(F.from_user.id == SUPPORT_ADMIN_ID, F.reply_to_message)
 async def support_admin_reply(message):
     uid = support_route(message)
     if not uid:
-        await message.answer("Ответьте на заголовок обращения SUPPORT, расположенный перед сообщением пользователя.")
+        await message.answer(T.SUPPORT_ADMIN_REPLY_ANSWER)
         return
     if not support_media_ok(message):
-        await message.answer("Можно отправить текст или изображение.")
+        await message.answer(T.SUPPORT_ADMIN_REPLY_ANSWER_2)
         return
     try:
         await bot.copy_message(chat_id=uid, from_chat_id=message.chat.id, message_id=message.message_id)
     except Exception as e:
         logging.warning("Support reply failed: %s", type(e).__name__)
-        await message.answer("Ответ не доставлен. Возможно, пользователь заблокировал бота.")
+        await message.answer(T.SUPPORT_ADMIN_REPLY_ANSWER_3)
         return
-    await message.answer("✓ Ответ доставлен.")
+    await message.answer(T.SUPPORT_ADMIN_REPLY_ANSWER_4)
 
 
 def support_is_active(message):
@@ -1866,7 +1914,7 @@ async def support_receive(message):
     if blocked(uid, "mute") or blocked(uid, "bot"):
         return
     if not support_media_ok(message):
-        await message.answer("Пришлите текст, фото или изображение файлом до 20 МБ.")
+        await message.answer(T.SUPPORT_RECEIVE_ANSWER)
         return
     now = time.monotonic()
     for key, stamps in list(support_limits.items()):
@@ -1876,7 +1924,7 @@ async def support_receive(message):
     stamps[:] = [t for t in stamps if now - t < 60]
     support_global[:] = [t for t in support_global if now - t < 60]
     if len(stamps) >= 8 or len(support_global) >= 40 or support_slots.locked():
-        await message.answer("Сообщение пока не отправлено. Подождите немного и повторите отправку.")
+        await message.answer(T.SUPPORT_RECEIVE_ANSWER_2)
         return
     stamps.append(now)
     support_global.append(now)
@@ -1895,22 +1943,27 @@ async def support_receive(message):
                 raise
     except Exception as e:
         logging.warning("Support delivery failed: %s", type(e).__name__)
-        await message.answer("Не удалось доставить сообщение. Попробуйте позже или используйте контакты поддержки.")
+        await message.answer(T.SUPPORT_RECEIVE_ANSWER_3)
         return
-    await message.answer("✓ Сообщение передано администратору.")
+    await message.answer(T.SUPPORT_RECEIVE_ANSWER_4)
 
 
 async def on_startup(bot: Bot):
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     try:
-        await bot.set_my_commands([types.BotCommand(command=k, description=v) for k,v in [("start","Главное меню"),("mypayments","Мои платежи"),("paysupport","Помощь с оплатой"),("support","Поддержка"),("cancel","Закрыть обращение"),("myid","Мой Telegram ID")]])
+        await bot.set_my_commands([types.BotCommand(command=k, description=v) for k,v in [("start","Главное меню"),("mypayments","Мои платежи"),("support","Поддержка"),("cancel","Закрыть обращение"),("myid","Мой Telegram ID")]])
     except TelegramAPIError:
         logging.warning("User command menu setup failed")
     if SUPPORT_ADMIN_ID:
         try:
-            await bot.set_my_commands([types.BotCommand(command="admin", description="Панель администратора"), types.BotCommand(command="start", description="Главное меню")] + [types.BotCommand(command=k, description=v.split(" — ")[-1][:100]) for k,v in ADMIN_HELP.items()], scope=types.BotCommandScopeChat(chat_id=SUPPORT_ADMIN_ID))
+            await bot.set_my_commands([types.BotCommand(command="admin", description=T.ON_STARTUP_BOTCOMMAND), types.BotCommand(command="start", description=T.ON_STARTUP_BOTCOMMAND_2)] + [types.BotCommand(command=k, description=v.split(" — ")[-1][:100]) for k,v in ADMIN_HELP.items()], scope=types.BotCommandScopeChat(chat_id=SUPPORT_ADMIN_ID))
         except TelegramAPIError:
             logging.warning("Admin command menu setup failed")
+
+
+@dp.message(F.text)
+async def unknown_text(message):
+    await message.answer(T.UNKNOWN_TEXT_ANSWER, reply_markup=get_main_reply_keyboard())
 
 
 async def main():
