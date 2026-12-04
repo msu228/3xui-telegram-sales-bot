@@ -103,7 +103,7 @@ PREMIUM_RENEW_MS = PREMIUM_RENEW_DAYS * 24 * 3600 * 1000
 
 # False = продление бесплатно на время тестов (звёзды не тратятся)
 # True  = продление через оплату Telegram Stars (XTR)
-RENEW_REQUIRES_STARS = False
+RENEW_REQUIRES_STARS = True
 STARS_RENEW_PRICE = 1
 
 # Контакты
@@ -133,6 +133,7 @@ user_locks = UserLocks()
 class PaymentStore:
     # Старый JSON-массив автоматически читается; новый формат хранит статусы.
     def __init__(self, filepath):
+        self.lock = threading.RLock()
         self.filepath = filepath
         self.records = {}
         if os.path.exists(filepath):
@@ -144,6 +145,10 @@ class PaymentStore:
                 raise ValueError("Invalid payment journal")
 
     def put(self, key, record):
+        with self.lock:
+            self._put(key, record)
+
+    def _put(self, key, record):
         updated = dict(self.records)
         updated[key] = record
         os.makedirs(os.path.dirname(os.path.abspath(self.filepath)), exist_ok=True)
@@ -162,6 +167,7 @@ class PaymentStore:
             os.close(fd)
 
 payment_store = PaymentStore(PROCESSED_PAYMENTS_FILE)
+trial_store = PaymentStore(os.getenv("TRIAL_USERS_FILE", "/root/xui-bot/trial_users.json"))
 
 # Ограничение обычных действий, платежные события не отбрасываются.
 
@@ -204,6 +210,8 @@ class AntiFlood(BaseMiddleware):
             return await handler(event, data)
 
         uid = user.id
+        if uid == SUPPORT_ADMIN_ID:
+            return await handler(event, data)
         if isinstance(event, types.Message) and getattr(data.get("handler"), "callback", None) in (support_receive, support_admin_reply):
             return await handler(event, data)
         action = (
@@ -536,57 +544,42 @@ class XUIClient:
         """
         Приводит инбаунды клиента в точное соответствие с target_inbound_ids:
         - добавляет в недостающие целевые инбаунды;
-        - удаляет из инбаундов, которых нет в target_inbound_ids.
+        - сохраняет остальные инбаунды, не удаляет клиента.
         """
-        target_set = {int(i) for i in target_inbound_ids}
+        targets = set(map(int, target_inbound_ids))
+        snapshot = self.get_all_inbounds()
+        available = {int(ib["id"]) for ib in snapshot}
+        if not targets <= available:
+            raise RuntimeError("Configured inbound missing")
+        entries = [(int(ib["id"]), cl) for ib in snapshot
+                   for cl in self._parse_clients(ib) if cl.get("email") == email]
+        present = {i for i, _ in entries}
+        if targets <= present:
+            return
+        if entries:
+            client = dict(entries[0][1])
+            if any(any(c.get(k) != client.get(k) for k in ("id", "subId", "enable", "totalGB", "expiryTime")) for _, c in entries):
+                raise RuntimeError("Inconsistent client records")
+            self.update_profile(email, client, present | targets)
+        else:
+            for i in sorted(targets):
+                self.add_client_to_inbound(i, client_uuid, sub_uuid, email, tg_id,
+                                           group_name, total_gb, expiry_time, limit_ip)
+        confirmed = self.get_all_inbounds()
+        if not targets <= {int(ib["id"]) for ib in confirmed for c in self._parse_clients(ib) if c.get("email") == email and str(c.get("id")) == str(client_uuid)}:
+            raise RuntimeError("Sync verification failed")
 
-        for inbound_id in target_inbound_ids:
-            ib_int = int(inbound_id)
-            existing = self.get_client_from_inbound(ib_int, email=email)
-            if not existing:
-                self.add_client_to_inbound(
-                    inbound_id=ib_int,
-                    client_uuid=client_uuid,
-                    sub_uuid=sub_uuid,
-                    email=email,
-                    tg_id=tg_id,
-                    group_name=group_name,
-                    total_gb=total_gb,
-                    expiry_time=expiry_time,
-                    limit_ip=limit_ip,
-                )
-
-        all_inbounds = self.get_all_inbounds()
-        for inbound in all_inbounds:
-            raw_ib_id = inbound.get("id")
-            if raw_ib_id is None:
-                continue
-            ib_int = int(raw_ib_id)
-            if ib_int in target_set:
-                continue
-
-            for client in self._parse_clients(inbound):
-                if client.get("email") == email:
-                    self.delete_client_by_email(email=email, inbound_id=ib_int)
+    def update_profile(self, email, client, ids):
+        from urllib.parse import quote
+        route = os.getenv("XUI_CLIENT_UPDATE_PATH", "/panel/api/clients/update/{email}")
+        path = route.format(email=quote(email, safe=""), id=quote(str(client["id"]), safe=""))
+        res = self.session.post(self.base_url + path, json={**client, "id": str(client["id"]), "email": email, "inboundIds": sorted(ids)}, timeout=10)
+        if res.status_code != 200 or not res.json().get("success"):
+            raise RuntimeError(f"Panel update failed (HTTP {res.status_code})")
 
     def process_user_promo(self, tg_id: int):
         email = f"tg_{tg_id}"
-        existing_client = None
-
-        for inbound_id in INBOUND_IDS:
-            found = self.get_client_from_inbound(int(inbound_id), email=email)
-            if found:
-                existing_client = found
-                break
-
-        if not existing_client:
-            for inbound in self.get_all_inbounds():
-                for client in self._parse_clients(inbound):
-                    if client.get("email") == email:
-                        existing_client = client
-                        break
-                if existing_client:
-                    break
+        existing_client = next((c for ib in self.get_all_inbounds() for c in self._parse_clients(ib) if c.get("email") == email), None)
 
         if not existing_client:
             client_uuid = str(uuid.uuid4())
@@ -613,16 +606,7 @@ class XUIClient:
 
     def _find_existing_premium_client(self, tg_id: int) -> dict | None:
         email = f"prem_{tg_id}"
-        for inbound_id in PREMIUM_INBOUND_IDS:
-            found = self.get_client_from_inbound(int(inbound_id), email=email)
-            if found:
-                return found
-
-        for inbound in self.get_all_inbounds():
-            for client in self._parse_clients(inbound):
-                if client.get("email") == email:
-                    return client
-        return None
+        return next((c for ib in self.get_all_inbounds() for c in self._parse_clients(ib) if c.get("email") == email), None)
 
     def get_or_sync_user_premium_3d(self, tg_id: int):
         """
@@ -669,7 +653,7 @@ class XUIClient:
         return sub_uuid, email, expiry_ms, False
 
 
-    def renew_user_premium(self, tg_id: int):
+    def renew_user_premium(self, tg_id: int, days=30, extra_bytes=PREMIUM_TOTAL_GB, plan=None, prepare=None):
         """Update the existing global client without deleting or resetting traffic."""
         from urllib.parse import quote
         email = f"prem_{tg_id}"
@@ -683,7 +667,9 @@ class XUIClient:
         now = int(time.time() * 1000)
         if not entries:
             client_uuid, sub_uuid = str(uuid.uuid4()), str(uuid.uuid4())
-            expiry, total = now + PREMIUM_RENEW_MS, PREMIUM_TOTAL_GB
+            expiry, total = now + days * 86400000, extra_bytes
+            if prepare:
+                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(targets)})
             self._sync_inbounds_exact(PREMIUM_INBOUND_IDS, email, tg_id,
                                       client_uuid, sub_uuid, GROUP_PREMIUM,
                                       total, expiry, PREMIUM_LIMIT_IP)
@@ -700,10 +686,12 @@ class XUIClient:
             old_expiry = int(client["expiryTime"])
             if old_total < 0 or old_expiry < 0:
                 raise RuntimeError("Unsupported premium limit or expiry")
-            total = old_total + PREMIUM_TOTAL_GB if old_total else 0
-            expiry = max(now, old_expiry) + PREMIUM_RENEW_MS if old_expiry else 0
+            total = old_total + extra_bytes if old_total else 0
+            expiry = max(now, old_expiry) + days * 86400000 if old_expiry else 0
             # Preserve existing memberships, add configured premium memberships.
             ids = {i for i, _ in entries} | targets
+            if prepare:
+                prepare({"id": client_uuid, "subId": sub_uuid, "expiry": expiry, "total": total, "ids": sorted(ids)})
             route = os.getenv("XUI_CLIENT_UPDATE_PATH", "/panel/api/clients/update/{email}")
             path = route.format(email=quote(email, safe=""), id=quote(client_uuid, safe=""))
             payload = {**client, "id": client_uuid, "email": email,
@@ -843,6 +831,14 @@ async def send_premium_get_or_sync(target_message: types.Message, tg_id: int):
     async with user_locks[tg_id]:
         if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
             raise RuntimeError("Access restricted")
+        existing = await panel_call(xui._find_existing_premium_client, tg_id)
+        if unresolved(tg_id):
+            await target_message.answer("Предыдущий платёж требует проверки. /paysupport")
+            return
+        if not existing and str(tg_id) in trial_store.records:
+            await target_message.answer("Пробный премиум уже использован. Вы можете оформить платную подписку.")
+            return
+        trial_store.put(str(tg_id), {"status": "reserved", "time": int(time.time())})
         sub_uuid, email, expiry_ms, already_exists = await panel_call(
             xui.get_or_sync_user_premium_3d, tg_id
         )
@@ -910,6 +906,9 @@ async def trigger_premium_renew_action(target_message, tg_id):
         async with user_locks[tg_id]:
             if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
                 return
+            if unresolved(tg_id):
+                await target_message.answer("Предыдущий платёж требует проверки. /paysupport")
+                return
             result = await panel_call(xui.renew_user_premium, tg_id)
         await send_renew_result(target_message, result)
         return
@@ -922,6 +921,9 @@ async def trigger_premium_renew_action(target_message, tg_id):
 async def on_pre_checkout_query(query):
     if blocked(query.from_user.id, "bot") or blocked(query.from_user.id, "vpn"):
         await query.answer(ok=False, error_message="Оформление доступа ограничено.")
+        return
+    if unresolved(query.from_user.id):
+        await query.answer(ok=False, error_message="Предыдущий платёж требует проверки. /paysupport")
         return
     ok = valid_payment(query.invoice_payload, query.from_user.id, query.currency, query.total_amount, True)
     if ok:
@@ -942,7 +944,7 @@ async def on_successful_payment(message):
         if old:
             await message.answer("Платёж уже учтён." if old["status"] == "completed" else "Платёж требует проверки. Обратитесь в /paysupport.")
             return
-        record = {"tg_id": uid, "amount": p.total_amount, "payload": p.invoice_payload, "status": "review"}
+        record = {"tg_id": uid, "amount": p.total_amount, "payload": p.invoice_payload, "currency": p.currency, "time": int(time.time()), "status": "review"}
         try:
             payment_store.put(charge, record)
             if not valid_payment(p.invoice_payload, uid, p.currency, p.total_amount):
@@ -957,8 +959,13 @@ async def on_successful_payment(message):
                         logging.warning("Payment review notification failed")
                 return
             payment_store.put(charge, {**record, "status": "processing"})
-            result = await panel_call(xui.renew_user_premium, uid)
-            payment_store.put(charge, {**record, "status": "completed"})
+            if unresolved(uid, exclude=charge):
+                raise RuntimeError("Earlier payment requires review")
+            def prepare(plan):
+                payment_store.put(charge, {**record, "status": "processing", "plan": plan})
+            result = await panel_call(xui.renew_user_premium, uid, 30, PREMIUM_TOTAL_GB, None, prepare)
+            payment_store.put(charge, {**payment_store.records[charge], "status": "completed"})
+            trial_store.put(str(uid), {"status": "used"})
         except Exception:
             logging.error("Payment processing failed; manual reconciliation required; charge=%s", charge)
             if SUPPORT_ADMIN_ID:
@@ -1008,7 +1015,7 @@ async def reply_my_sub(message: types.Message):
         await message.answer(summary, parse_mode="Markdown")
     except Exception as e:
         logging.error("Ошибка получения сводки подписки")
-        await message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.message(F.text == "ℹ️ Инфо")
@@ -1033,7 +1040,7 @@ async def reply_promo(message: types.Message):
         ": " + str(e) if type(e) is RuntimeError else ""
     )
 )
-        await message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
     finally:
         await wait_msg.delete()
 
@@ -1045,7 +1052,7 @@ async def reply_premium_get(message: types.Message):
         await send_premium_get_or_sync(message, message.from_user.id)
     except Exception as e:
         logging.error("Ошибка получения/синхронизации премиум-клиента")
-        await message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
     finally:
         await wait_msg.delete()
 
@@ -1056,7 +1063,7 @@ async def reply_premium_renew(message: types.Message):
         await trigger_premium_renew_action(message, tg_id=message.from_user.id)
     except Exception as e:
         logging.error("Ошибка продления премиума")
-        await message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.message(F.text == "🌐 DNS-туннель (free)")
@@ -1070,7 +1077,7 @@ async def reply_manual(message: types.Message):
         await send_manual_pdf(message)
     except Exception as e:
         logging.error("Ошибка отправки руководства")
-        await message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 # --- Обработчики inline-кнопок ---
@@ -1082,7 +1089,7 @@ async def cb_my_sub(callback: types.CallbackQuery):
         await callback.message.answer(summary, parse_mode="Markdown")
     except Exception as e:
         logging.error("Ошибка получения сводки подписки")
-        await callback.message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.callback_query(F.data == "show_info")
@@ -1104,7 +1111,7 @@ async def cb_promo(callback: types.CallbackQuery):
         await send_promo_access(callback.message, callback.from_user.id)
     except Exception as e:
         logging.exception("Ошибка создания промо-клиента")
-        await callback.message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.callback_query(F.data == "get_premium")
@@ -1114,7 +1121,7 @@ async def cb_premium_get(callback: types.CallbackQuery):
         await send_premium_get_or_sync(callback.message, callback.from_user.id)
     except Exception as e:
         logging.error("Ошибка получения/синхронизации премиум-клиента")
-        await callback.message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.callback_query(F.data == "renew_premium_1m")
@@ -1124,7 +1131,7 @@ async def cb_premium_renew(callback: types.CallbackQuery):
         await trigger_premium_renew_action(callback.message, tg_id=callback.from_user.id)
     except Exception as e:
         logging.error("Ошибка продления премиума")
-        await callback.message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 @dp.callback_query(F.data == "get_dns_tunnel")
@@ -1140,7 +1147,7 @@ async def cb_manual(callback: types.CallbackQuery):
         await send_manual_pdf(callback.message)
     except Exception as e:
         logging.error("Ошибка отправки руководства")
-        await callback.message.answer("❌ Временная ошибка. Попробуйте позже или обратитесь в поддержку.")
+        await callback.message.answer("Сейчас не удалось выполнить запрос. Попробуйте позже или обратитесь в поддержку.")
 
 
 # ==================== ПОДДЕРЖКА ====================
@@ -1303,13 +1310,17 @@ def set_vpn_enabled(uid, enabled, restore=None):
                 f"{res.json().get('msg', 'No message')}"
             )
     # Never claim success until the panel confirms all matching records.
+    seen = set()
     for ib in xui.get_all_inbounds():
         for cl in xui._parse_clients(ib):
             email = cl.get("email")
             if email in clients:
+                seen.add((email, int(ib["id"])))
                 target = bool(restore.get(email, True)) if enabled and restore is not None else enabled
                 if bool(cl.get("enable")) != target:
                     raise RuntimeError("Panel verification failed")
+    if not {(email, i) for email, entries in clients.items() for i, _ in entries} <= seen:
+        raise RuntimeError("Panel client disappeared")
     return len(clients)
 
 
@@ -1402,6 +1413,107 @@ dp.message.outer_middleware(ModerationMiddleware())
 dp.callback_query.outer_middleware(ModerationMiddleware())
 
 
+
+def unresolved(uid, exclude=None):
+    return any(k != exclude and r.get('tg_id') == uid and r.get('status') not in ('completed', 'refunded') for k,r in payment_store.records.items())
+
+ADMIN_HELP = {
+    'payments': '/payments — последние платежи', 'pending': '/pending — незавершённые платежи',
+    'reconcile': '/reconcile CHARGE_ID — сверить начисление с панелью (без повторного начисления)',
+    'refund': '/refund CHARGE_ID confirm — вернуть Stars (доступ не отзывается)',
+    'userinfo': '/userinfo ID — информация о клиенте', 'grant': '/grant ID DAYS GB — начислить дни и GiB',
+    'stats': '/stats — статистика', 'banlist': '/banlist — блокировки',
+    'ban': '/ban ID — бан бота', 'unban': '/unban ID — снять бан', 'mute': '/mute ID — мут',
+    'unmute': '/unmute ID — снять мут', 'banvpn': '/banvpn ID — отключить VPN', 'unbanvpn': '/unbanvpn ID — восстановить VPN',
+}
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data='adm:'+cmd) for label,cmd in row] for row in [
+        [('💳 Платежи','payments'),('⏳ Ожидают','pending')], [('👤 Клиент','userinfo'),('➕ Начислить','grant')],
+        [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('📖 Все команды','help')]]])
+
+async def admin_run(message, cmd, args):
+    if cmd in ('admin','help'):
+        await message.answer('Панель администратора\n\n'+'\n'.join(ADMIN_HELP.values()), reply_markup=admin_keyboard()); return
+    if cmd in ('payments','pending'):
+        rows = [(k,r) for k,r in payment_store.records.items() if cmd=='payments' or r.get('status') not in ('completed','refunded')]
+        for k,r in reversed(rows[-15:]):
+            await message.answer(f"{k}\nUID: {r.get('tg_id','?')} | {r.get('amount','?')} Stars | {r.get('status','?')}")
+        if not rows: await message.answer('Нет записей.')
+        return
+    if cmd == 'stats':
+        ibs = await panel_call(xui.get_all_inbounds)
+        profiles = {c['email'] for ib in ibs for c in xui._parse_clients(ib) if c.get('email')}
+        await message.answer(f"Инбаунды: {len(ibs)}\nПромо: {sum(e.startswith('tg_') for e in profiles)}\nПремиум: {sum(e.startswith('prem_') for e in profiles)}\nПлатежи в журнале: {len(payment_store.records)}\nОжидают проверки: {sum(r.get('status') not in ('completed','refunded') for r in payment_store.records.values())}"); return
+    if cmd in ('reconcile','refund'):
+        if not args: await message.answer(ADMIN_HELP[cmd]); return
+        charge = args[0]; rec = payment_store.records.get(charge)
+        if not rec or not rec.get('tg_id'): await message.answer('Нет записи с ID пользователя.'); return
+        uid = rec['tg_id']
+        async with user_locks[uid]:
+            rec = payment_store.records[charge]
+            if cmd == 'refund':
+                if args[1:] != ['confirm']: await message.answer(ADMIN_HELP[cmd]); return
+                if rec.get('status') in ('refunded','refund_pending'): await message.answer('Возврат уже выполнен или требует ручной сверки.'); return
+                if rec.get('currency','XTR') != 'XTR': await message.answer('Не Stars.'); return
+                payment_store.put(charge,{**rec,'status':'refund_pending','previous_status':rec.get('status')})
+                await bot.refund_star_payment(user_id=uid, telegram_payment_charge_id=charge)
+                payment_store.put(charge,{**rec,'status':'refunded'})
+                await message.answer('Stars возвращены. VPN-доступ не изменён.'); return
+            if rec.get('status') not in ('processing','review'): await message.answer('Статус не допускает сверку.'); return
+            plan = rec.get('plan')
+            if not plan: await message.answer('Нет сохранённого плана. Нужна ручная проверка.'); return
+            ibs = await panel_call(xui.get_all_inbounds)
+            entries = [(int(ib['id']),c) for ib in ibs for c in xui._parse_clients(ib) if c.get('email') == f'prem_{uid}']
+            if set(plan['ids']) <= {i for i,c in entries} and all(str(c.get('id'))==plan['id'] and (c.get('subId') or plan['id'])==plan['subId'] and int(c.get('expiryTime',-1))==plan['expiry'] and int(c.get('totalGB',-1))==plan['total'] for i,c in entries):
+                payment_store.put(charge,{**rec,'status':'completed'}); await message.answer('Начисление подтверждено. Повторного продления нет.')
+            else: await message.answer('План не совпадает с панелью. Автоматически ничего не начислено.')
+        return
+    if cmd in ('userinfo','grant'):
+        if not args or not args[0].isdigit() or len(args[0])>16 or int(args[0])<=0: await message.answer(ADMIN_HELP[cmd]); return
+        uid=int(args[0])
+        if cmd=='userinfo':
+            ibs=await panel_call(xui.get_all_inbounds)
+            lines=[f'UID: {uid}', 'Блокировки: '+', '.join(k for k in ('bot','mute','vpn') if blocked(uid,k))]
+            for ib in ibs:
+                for c in xui._parse_clients(ib):
+                    if c.get('email') in (f'tg_{uid}',f'prem_{uid}'):
+                        lines.append(f"{c['email']} | inbound {ib['id']} | enable={c.get('enable')} | {format_expiry_human(int(c.get('expiryTime') or 0))} | {format_bytes(int(c.get('totalGB') or 0)) if c.get('totalGB') else 'Безлимит'}")
+            await message.answer('\n'.join(lines)[:3900],reply_markup=moderation_keyboard(uid)); return
+        if len(args)!=3 or not all(a.isdigit() and len(a)<=7 for a in args[1:]): await message.answer(ADMIN_HELP[cmd]); return
+        days,gb=map(int,args[1:]);
+        if not (1<=days<=3650 and 1<=gb<=100000): await message.answer('Допустимо 1–3650 дней, 1–100000 GiB.'); return
+        async with user_locks[uid]:
+            if blocked(uid,'vpn') or unresolved(uid): await message.answer('VPN заблокирован или есть незавершённый платёж.'); return
+            result=await panel_call(xui.renew_user_premium,uid,days,gb*1024**3)
+            trial_store.put(str(uid),{'status':'used'})
+        await message.answer(f'Начислено: {uid}, до {format_expiry_human(result[2])}, лимит {format_bytes(result[3]) if result[3] else "Безлимит"}.'); return
+    await message.answer(ADMIN_HELP.get(cmd,'Используйте /admin'))
+
+@dp.message(Command('admin','payments','pending','reconcile','refund','userinfo','grant','stats'))
+async def admin_command(message):
+    if message.from_user.id != SUPPORT_ADMIN_ID: return
+    parts=message.text.split(); cmd=parts[0][1:].split('@')[0]
+    try: await admin_run(message,cmd,parts[1:])
+    except Exception as e:
+        logging.warning('Admin operation %s failed: %s',cmd,type(e).__name__)
+        await message.answer('Операция не подтверждена. Проверьте журнал и панель перед повтором.')
+
+@dp.callback_query(F.data.startswith('adm:'))
+async def admin_callback(callback):
+    await callback.answer()
+    if callback.from_user.id != SUPPORT_ADMIN_ID: return
+    cmd=callback.data[4:]
+    try:
+        if cmd=='banlist':
+            rows=[f"{uid}: "+', '.join(k for k in ('bot','mute','vpn') if r.get(k)) for uid,r in ban_store.records.items() if any(r.get(k) for k in ('bot','mute','vpn'))]
+            for i in range(0,len(rows),50): await callback.message.answer('\n'.join(rows[i:i+50]))
+            if not rows: await callback.message.answer('Список пуст.')
+        else: await admin_run(callback.message,cmd,[])
+    except Exception as e:
+        logging.warning('Admin menu failed: %s',type(e).__name__)
+        await callback.message.answer('Не удалось выполнить запрос.')
+
 @dp.message(F.from_user.id == SUPPORT_ADMIN_ID, F.reply_to_message)
 async def support_admin_reply(message):
     uid = support_route(message)
@@ -1466,6 +1578,11 @@ async def support_receive(message):
 
 async def on_startup(bot: Bot):
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    if SUPPORT_ADMIN_ID:
+        try:
+            await bot.set_my_commands([types.BotCommand(command="admin", description="Панель администратора"), types.BotCommand(command="start", description="Главное меню")] + [types.BotCommand(command=k, description=v.split(" — ")[-1][:100]) for k,v in ADMIN_HELP.items()], scope=types.BotCommandScopeChat(chat_id=SUPPORT_ADMIN_ID))
+        except TelegramAPIError:
+            logging.warning("Admin command menu setup failed")
 
 
 async def main():
