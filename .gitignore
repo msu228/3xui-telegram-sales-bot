@@ -1,7 +1,28 @@
-venv/
-__pycache__/
-*.py[cod]
-.env
+cat >> .gitignore <<'EOF'
+
+# Secrets
 secrets.env
+.env
+
+# Python environment
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Legacy runtime storage
 processed_stars_payments.json
-*.tmp
+banned_users.json
+trial_users.json
+users_identity.json
+subscription_audit.json
+menu_labels.json
+
+# Backups and archives
+*.bak
+*.zip
+*.dump
+*.sql
+*.tar.gz
+backups/
+EOF

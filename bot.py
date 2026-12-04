@@ -132,48 +132,13 @@ class UserLocks:
 user_locks = UserLocks()
 
 
-class PaymentStore:
-    # Старый JSON-массив автоматически читается; новый формат хранит статусы.
-    def __init__(self, filepath):
-        self.lock = threading.RLock()
-        self.filepath = filepath
-        self.records = {}
-        if os.path.exists(filepath):
-            with open(filepath, encoding="utf-8") as f:
-                data = json.load(f)
-            self.records = ({str(x): {"status": "completed"} for x in data}
-                            if isinstance(data, list) else data)
-            if not isinstance(self.records, dict):
-                raise ValueError("Invalid payment journal")
+# PostgreSQL is the only runtime storage. JSON files are import sources only.
+from storage import Store as PaymentStore, initialize_storage, close_storage
+initialize_storage(os.environ["DATABASE_URL"])
 
-    def put(self, key, record):
-        with self.lock:
-            self._put(key, record)
-
-    def _put(self, key, record):
-        updated = dict(self.records)
-        updated[key] = record
-        self.replace(updated)
-
-    def replace(self, updated):
-        os.makedirs(os.path.dirname(os.path.abspath(self.filepath)), exist_ok=True)
-        tmp = self.filepath + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(updated, f, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.filepath)
-        self.records = updated
-        fd = os.open(os.path.dirname(os.path.abspath(self.filepath)), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-payment_store = PaymentStore(PROCESSED_PAYMENTS_FILE)
-identity_store = PaymentStore(os.getenv("IDENTITY_USERS_FILE", "/root/xui-bot/users_identity.json"))
-trial_store = PaymentStore(os.getenv("TRIAL_USERS_FILE", "/root/xui-bot/trial_users.json"))
+payment_store = PaymentStore("payments", PROCESSED_PAYMENTS_FILE)
+identity_store = PaymentStore("users", os.getenv("IDENTITY_USERS_FILE", "/root/xui-bot/users_identity.json"))
+trial_store = PaymentStore("trials", os.getenv("TRIAL_USERS_FILE", "/root/xui-bot/trial_users.json"))
 
 def remember_identity(user):
     if not user or user.is_bot:
@@ -339,37 +304,14 @@ def get_start_inline_keyboard():
 
 # Accept labels from older persistent Telegram reply keyboards as well.
 MENU_LABELS = {v[0]: k for k, v in MENUS.items()}
-MENU_LABELS.update({
-    "📊 Мой кабинет": "subs", "🛒 Тарифы и доступ": "tariffs",
-    "🛠 Халявные плюшки": "tools", "💬Инфо и Поддержка": "support",
-    "📊 Мои подписки": "subs", "Мои подписки": "subs",
-    "💬 Поддержка": "support", "Поддержка": "support",
-    "💬 Инфо и Поддержка": "support",
-    "🛠 Инструменты": "tools", "🛠️ Инструменты": "tools",
-    "Инструменты": "tools", "🛠️ Халявные плюшки": "tools",
-})
-
 for key, (label, _) in MENUS.items():
     if not label.strip() or label.startswith("/") or label in {"📊 Моя подписка", "ℹ️ Инфо", "📬 Контакты", "🎁 Промо-доступ", "💎 Получить премиум", "🔄 Продлить премиум (+30 дней)", "🌐 DNS-туннель (free)", "📘 Руководство пользования сетью"} or MENU_LABELS.get(label) != key or sum(v[0] == label for v in MENUS.values()) != 1:
         raise ValueError(f"Conflicting menu label: {label}")
-
-# Keep previously published reply-keyboard labels across restarts.
-menu_store = PaymentStore(os.getenv("MENU_LABELS_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "menu_labels.json")))
-for label, key in menu_store.records.items():
-    if key in MENUS and label not in MENU_LABELS:
-        MENU_LABELS[label] = key
-for key, (label, _) in MENUS.items():
-    if menu_store.records.get(label, key) != key:
-        raise ValueError(f"Menu label was previously assigned to another section: {label}")
-if menu_store.records != MENU_LABELS:
-    menu_store.replace(MENU_LABELS)
 
 @dp.message(F.text.in_(list(MENU_LABELS)))
 async def section_reply(message):
     support_sessions.pop(message.from_user.id, None)
     key = MENU_LABELS[message.text]
-    if message.text != MENUS[key][0]:
-        await message.answer(T.SECTION_REPLY_ANSWER, reply_markup=get_main_reply_keyboard())
     await message.answer(MENUS[key][0], reply_markup=section_keyboard(key))
 
 @dp.callback_query(F.data.startswith("menu_"))
@@ -854,7 +796,7 @@ except Exception as e:
 
 
 # Audit: one persisted baseline and per-user history; no traffic polling events.
-audit_store = PaymentStore(os.getenv("SUBSCRIPTION_AUDIT_FILE", "/root/xui-bot/subscription_audit.json"))
+audit_store = PaymentStore("audit", os.getenv("SUBSCRIPTION_AUDIT_FILE", "/root/xui-bot/subscription_audit.json"))
 audit_lock = threading.RLock()
 
 
@@ -1420,7 +1362,7 @@ def support_route(message):
 
 # ==================== МОДЕРАЦИЯ ====================
 BAN_FILE = os.getenv("BANNED_USERS_FILE", "/root/xui-bot/banned_users.json")
-ban_store = PaymentStore(BAN_FILE)
+ban_store = PaymentStore("bans", BAN_FILE)
 
 
 def blocked(uid, kind):
@@ -1840,6 +1782,14 @@ async def broadcast_command(message):
     body = parts[1].strip()
     if len(body.encode("utf-16-le")) // 2 > 4096:
         await message.answer(T.BROADCAST_TOO_LONG); return
+    try:
+        await panel_call(sync_panel_users)
+    except Exception:
+        logging.exception("Broadcast recipient sync failed")
+        await message.answer(T.BROADCAST_SYNC_ERROR)
+        return
+    if broadcast_running:
+        await message.answer(T.BROADCAST_BUSY); return
     recipients = tuple(sorted({int(k) for k in identity_store.records if str(k).isdigit() and 0 < int(k) != SUPPORT_ADMIN_ID}))
     token = uuid.uuid4().hex
     broadcast_draft = (token, body, recipients, time.monotonic() + 600)
@@ -1862,6 +1812,7 @@ async def broadcast_callback(callback):
         await callback.answer(T.BROADCAST_CANCELLED); return
     broadcast_running = True
     sent = skipped = failed = 0
+    undelivered = []
     try:
         await callback.answer()
         await callback.message.answer(T.BROADCAST_STARTED.format(len(draft[2])))
@@ -1877,11 +1828,15 @@ async def broadcast_callback(callback):
                         await asyncio.sleep(exc.retry_after + 1)
             except TelegramForbiddenError:
                 skipped += 1
+                undelivered.append((uid, "запрещено Telegram"))
             except Exception as exc:
                 failed += 1
+                undelivered.append((uid, type(exc).__name__))
                 logging.warning("Broadcast delivery failed uid=%s: %s", uid, type(exc).__name__)
             await asyncio.sleep(0.1)
         await callback.message.answer(T.BROADCAST_RESULT.format(sent, skipped, failed))
+        for uid, reason in undelivered:
+            await callback.message.answer(T.BROADCAST_UNDELIVERED.format(user_label(uid), reason))
     finally:
         broadcast_running = False
 
@@ -1948,7 +1903,24 @@ async def support_receive(message):
     await message.answer(T.SUPPORT_RECEIVE_ANSWER_4)
 
 
+def sync_panel_users():
+    ids = {email.split("_", 1)[1] for email in audit_profiles(xui.get_all_inbounds())}
+    with identity_store.lock:
+        for uid in ids:
+            if uid not in identity_store.records:
+                identity_store.put(uid, {"username": None, "name": ""})
+    return list(ids)
+
+
 async def on_startup(bot: Bot):
+    try:
+        ids = await panel_call(sync_panel_users)
+        for uid in ids:
+            if not identity_store.records.get(uid, {}).get("name"):
+                await refresh_identity(int(uid))
+                await asyncio.sleep(0.1)
+    except Exception:
+        logging.exception("Initial panel user sync failed")
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     try:
         await bot.set_my_commands([types.BotCommand(command=k, description=v) for k,v in [("start","Главное меню"),("mypayments","Мои платежи"),("support","Поддержка"),("cancel","Закрыть обращение"),("myid","Мой Telegram ID")]])
@@ -1975,6 +1947,7 @@ async def main():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        close_storage()
 
 
 if __name__ == "__main__":
