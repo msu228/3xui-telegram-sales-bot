@@ -103,7 +103,7 @@ PREMIUM_RENEW_MS = PREMIUM_RENEW_DAYS * 24 * 3600 * 1000
 
 # False = продление бесплатно на время тестов (звёзды не тратятся)
 # True  = продление через оплату Telegram Stars (XTR)
-RENEW_REQUIRES_STARS = True
+RENEW_REQUIRES_STARS = False
 STARS_RENEW_PRICE = 1
 
 # Контакты
@@ -278,10 +278,10 @@ async def panel_call(fn, *args):
         return await asyncio.to_thread(fn, *args)
 
 MENUS = {
-    "subs": ("📊 Мои подписки", [("Посмотреть подписки", "my_sub"), ("Продлить премиум", "renew_premium_1m")]),
+    "subs": ("📊 Мой кабинет", [("Посмотреть подписки", "my_sub"), ("Продлить премиум", "renew_premium_1m")]),
     "tariffs": ("🛒 Тарифы и доступ", [("🎁 Промо-доступ", "get_promo"), ("💎 Пробный премиум", "get_premium"), ("⭐ Купить / продлить на 30 дней", "renew_premium_1m"), ("ℹ️ Инфо", "show_info")]),
-    "tools": ("🛠 Инструменты", [("🌐 DNS-туннель", "get_dns_tunnel"), ("📘 Руководство", "get_manual")]),
-    "support": ("💬 Поддержка", [("✉️ Написать администратору", "support_open"), ("📬 Контакты", "show_contacts"), ("💳 Помощь с оплатой", "pay_help"), ("ℹ️ Условия", "show_info")]),
+    "tools": ("🛠 Халявные плюшки", [("🌐 DNS-туннель", "get_dns_tunnel"), ("📘 Руководство", "get_manual")]),
+    "support": ("💬Инфо и Поддержка", [("✉️ Написать администратору", "support_open"), ("📬 Контакты", "show_contacts"), ("ℹ️ Условия", "show_info")]),
 }
 
 def get_main_reply_keyboard():
@@ -336,10 +336,12 @@ def get_tariffs_info_text() -> str:
     )
     return (
         "ℹ️ **Информация о сервисе и условиях:**\n\n"
-        "• **Формат работы:** сервис предоставляется **As Is** («как есть»), без гарантий бесперебойной работы, возвратов и SLA.\n"
-        "• **Нагрузка и доступность:** нашими услугами пользуются десятки человек, и работающие подключения есть практически всегда.\n"
-        "• **Модерация и возвраты:** администратор оставляет за собой право отключить клиента без возврата средств в случае подозрения на злоупотребления.\n"
-        "• **Характер проекта:** проект некоммерческий — платные услуги ставят целью отбить затраты на инфраструктуру.\n"
+        "• **Формат работы:** сервис предоставляется **As Is** («как есть»), без каких-либо гарантий и SLA.\n"
+        "• **Запрещено:**\n 1) Нарушение законодательства страны Вашего пребывания и стран, где расположены сервера, спам, DoS-атаки. \n"
+        "2) Скачивание и разадча защищенного авторским правом контента через подключения, кроме тех, где разрешено явно.\n"
+        "3) Использование сервиса в коммерческих целях, публичных VPN/proxy, создание чрезмерно выскокой нагрузки/объемов трафика без разрешения админа.\n"
+        "• Нарушения могут привести к бану без компенсации.\n\n"
+        "• **Характер проекта:** проект некоммерческий — донаты ставят целью отбить затраты на инфраструктуру. За донаты live-женскими нюдсами можно получить халявный вечный премиум\n"
         "• **Безопасность оплаты звёздами:** платить Telegram Stars безопасно, т.к. экстремист — Пабло, а не его телеграм.\n\n"
         "1️⃣ **Промо-доступ:**\n"
         f"• Трафик: Безлимит | Устройства: До {PROMO_LIMIT_IP} IP одновременно\n\n"
@@ -349,8 +351,6 @@ def get_tariffs_info_text() -> str:
         f"• Устройства: До {PREMIUM_LIMIT_IP} IP одновременно\n\n"
         "3️⃣ **DNS-туннель (free):**\n"
         "• Резервный канал связи для мессенджеров при жёстких ограничениях мобильного интернета\n\n"
-        "⚖️ **Условия:** торренты, спам и DDoS строго запрещены.\n"
-        "  Торренты разрешены лишь на тех подключениях, где указано явно\n"
         "• LTE сейчас на т/о\n"
         f"{TERMS_NOTICE}"
     )
@@ -382,7 +382,7 @@ def get_dns_tunnel_text() -> str:
         f"{resolvers_block}"
         "📱 **Клиенты:**\n"
         "• [MasterDnsVPN](https://github.com/masterking32/MasterDnsVPN/blob/main/README_RU.MD)\n"
-        "• Хороший клиент под Android: [MasterDnsVPN-AndroidClient](https://github.com/Hidden-Node/MasterDnsVPN-AndroidClient)\n"
+        "• Клиенты под Android: [MasterDnsVPN-AndroidClient](https://github.com/Hidden-Node/MasterDnsVPN-AndroidClient)\n"
         "• Для яблодрочеров [NexaTunel App](https://apps.apple.com/app/id6766783641)\n\n"
         "DNS-туннель -- заяц-тормоз, но чатиться позволит даже в условиях жесткого органичения мобильного интернета.\n\n"
         f"{TERMS_NOTICE}"
@@ -405,14 +405,7 @@ def format_expiry_human(expiry_ms: int) -> str:
 
 
 def _normalize_total_bytes(raw_total: int | float) -> int:
-    val = int(raw_total or 0)
-    if val <= 0:
-        return 0
-    if val == 1073741824:
-        return val * 1024
-    if val >= 1024**4:
-        return val
-    return val * (1024**3)
+    return max(0, int(raw_total or 0))
 
 
 class XUIClient:
@@ -650,7 +643,7 @@ class XUIClient:
                 client_uuid=client_uuid,
                 sub_uuid=sub_uuid,
                 group_name=GROUP_PREMIUM,
-                total_gb=PREMIUM_TOTAL_GB,
+                total_gb=int(existing["totalGB"]),
                 expiry_time=expiry_ms,
                 limit_ip=PREMIUM_LIMIT_IP,
             )
@@ -676,94 +669,56 @@ class XUIClient:
         return sub_uuid, email, expiry_ms, False
 
 
-    def _compute_premium_carryover_total(self, email: str, existing: dict, all_inbounds: list[dict]) -> int:
-        """
-        Вычисляет новый лимит трафика при пересоздании:
-        PREMIUM_TOTAL_GB (1 ТБ) + остаток старого лимита (если старый лимит был задан и не исчерпан).
-        """
-        used_bytes = 0
-        max_total_bytes = 0
-
-        for ib in all_inbounds:
-            client_stats = ib.get("clientStats") or []
-            for st in client_stats:
-                if isinstance(st, dict) and st.get("email") == email:
-                    used_bytes += int(st.get("up") or 0) + int(st.get("down") or 0)
-                    st_total = _normalize_total_bytes(st.get("total") or 0)
-                    if st_total > max_total_bytes:
-                        max_total_bytes = st_total
-
-            for cl in self._parse_clients(ib):
-                if cl.get("email") == email:
-                    cl_total = _normalize_total_bytes(cl.get("totalGB") or 0)
-                    if cl_total > max_total_bytes:
-                        max_total_bytes = cl_total
-
-        if max_total_bytes <= 0:
-            max_total_bytes = _normalize_total_bytes(existing.get("totalGB") or PREMIUM_TOTAL_GB)
-
-        remaining_bytes = max(0, max_total_bytes - used_bytes)
-        new_total = int(PREMIUM_TOTAL_GB + remaining_bytes)
-
-        logging.info(
-            f"Расчёт лимита для {email}: old_limit={format_bytes(max_total_bytes)}, "
-            f"used={format_bytes(used_bytes)}, carryover={format_bytes(remaining_bytes)}, "
-            f"new_total={format_bytes(new_total)} ({new_total})"
-        )
-        return new_total
-
-    def renew_user_premium_by_recreate(self, tg_id: int):
-        """
-        Пересоздаёт премиум-клиента во всех целевых инбаундах через /panel/api/clients/del/{email} + /panel/api/clients/add
-        с теми же id/subId/email/tgId/group, добавляя остаток старого трафика к новому лимиту 1 ТБ и продлевая на +30 дней.
-        """
+    def renew_user_premium(self, tg_id: int):
+        """Update the existing global client without deleting or resetting traffic."""
+        from urllib.parse import quote
         email = f"prem_{tg_id}"
-        existing = self._find_existing_premium_client(tg_id)
-        if not existing:
+        inbounds = self.get_all_inbounds()
+        targets = set(PREMIUM_INBOUND_IDS)
+        available = {int(ib["id"]) for ib in inbounds}
+        if not targets <= available:
+            raise RuntimeError("Configured premium inbound missing")
+        entries = [(int(ib["id"]), cl) for ib in inbounds
+                   for cl in self._parse_clients(ib) if cl.get("email") == email]
+        now = int(time.time() * 1000)
+        if not entries:
             client_uuid, sub_uuid = str(uuid.uuid4()), str(uuid.uuid4())
-            expiry = int(time.time()*1000) + PREMIUM_RENEW_MS
+            expiry, total = now + PREMIUM_RENEW_MS, PREMIUM_TOTAL_GB
             self._sync_inbounds_exact(PREMIUM_INBOUND_IDS, email, tg_id,
                                       client_uuid, sub_uuid, GROUP_PREMIUM,
-                                      PREMIUM_TOTAL_GB, expiry, PREMIUM_LIMIT_IP)
-            return sub_uuid, email, expiry, PREMIUM_TOTAL_GB
-
-        client_uuid = str(existing.get("id") or uuid.uuid4())
-        sub_uuid = str(existing.get("subId") or client_uuid)
-        limit_ip = int(existing.get("limitIp") or PREMIUM_LIMIT_IP)
-
-        all_inbounds = self.get_all_inbounds()
-        new_total_gb = self._compute_premium_carryover_total(email=email, existing=existing, all_inbounds=all_inbounds)
-
-        now_ms = int(time.time() * 1000)
-        max_expiry = int(existing.get("expiryTime") or 0)
-        for inbound_id in PREMIUM_INBOUND_IDS:
-            cl = self.get_client_from_inbound(int(inbound_id), email=email)
-            if cl:
-                c_exp = int(cl.get("expiryTime") or 0)
-                if c_exp > max_expiry:
-                    max_expiry = c_exp
-
-        base_ms = max_expiry if max_expiry > now_ms else now_ms
-        new_expiry_ms = base_ms + PREMIUM_RENEW_MS
-
-        # Удаляем старую запись клиента по email
-        self.delete_client_by_email(email=email)
-
-        # Добавляем заново в актуальные PREMIUM_INBOUND_IDS с новыми +30 днями и новым лимитом
-        for inbound_id in PREMIUM_INBOUND_IDS:
-            self.add_client_to_inbound(
-                inbound_id=int(inbound_id),
-                client_uuid=client_uuid,
-                sub_uuid=sub_uuid,
-                email=email,
-                tg_id=tg_id,
-                group_name=GROUP_PREMIUM,
-                total_gb=new_total_gb,
-                expiry_time=new_expiry_ms,
-                limit_ip=limit_ip,
-            )
-
-        return sub_uuid, email, new_expiry_ms, new_total_gb
+                                      total, expiry, PREMIUM_LIMIT_IP)
+            ids = targets
+        else:
+            client = dict(entries[0][1])
+            client_uuid = str(client["id"])
+            sub_uuid = client.get("subId") or client_uuid
+            # Do not silently merge inconsistent client identities or limits.
+            fields = ("id", "subId", "totalGB", "expiryTime", "enable")
+            if any(any(cl.get(k) != client.get(k) for k in fields) for _, cl in entries):
+                raise RuntimeError("Inconsistent premium client records")
+            old_total = int(client["totalGB"])
+            old_expiry = int(client["expiryTime"])
+            if old_total < 0 or old_expiry < 0:
+                raise RuntimeError("Unsupported premium limit or expiry")
+            total = old_total + PREMIUM_TOTAL_GB if old_total else 0
+            expiry = max(now, old_expiry) + PREMIUM_RENEW_MS if old_expiry else 0
+            # Preserve existing memberships, add configured premium memberships.
+            ids = {i for i, _ in entries} | targets
+            route = os.getenv("XUI_CLIENT_UPDATE_PATH", "/panel/api/clients/update/{email}")
+            path = route.format(email=quote(email, safe=""), id=quote(client_uuid, safe=""))
+            payload = {**client, "id": client_uuid, "email": email,
+                       "totalGB": total, "expiryTime": expiry, "inboundIds": sorted(ids)}
+            res = self.session.post(self.base_url + path, json=payload, timeout=10)
+            if res.status_code != 200 or not res.json().get("success"):
+                raise RuntimeError(f"Premium update failed (HTTP {res.status_code})")
+        confirmed = [(int(ib["id"]), cl) for ib in self.get_all_inbounds()
+                     for cl in self._parse_clients(ib) if cl.get("email") == email]
+        if not ids <= {i for i, _ in confirmed} or any(
+            str(cl.get("id")) != client_uuid or (cl.get("subId") or client_uuid) != sub_uuid
+            or int(cl.get("totalGB", -1)) != total or int(cl.get("expiryTime", -1)) != expiry
+            for _, cl in confirmed):
+            raise RuntimeError("Premium update verification failed")
+        return sub_uuid, email, expiry, total
 
     def get_user_subscriptions_summary(self, tg_id: int) -> str:
         """Собирает сводку по подпискам и остаткам лимитов пользователя из панели"""
@@ -805,8 +760,7 @@ class XUIClient:
                     if cl_expiry > prem_expiry:
                         prem_expiry = cl_expiry
                     cl_total = _normalize_total_bytes(cl.get("totalGB") or 0)
-                    if cl_total > 0:
-                        prem_total_bytes = cl_total
+                    prem_total_bytes = cl_total
 
         lines = [f"📊 **Ваши подписки:**\n"]
 
@@ -827,7 +781,7 @@ class XUIClient:
             lines.append(
                 f"💎 **Премиум:**\n"
                 f"• Использовано: `{format_bytes(prem_used_bytes)}`\n"
-                f"• Остаток лимита: `{format_bytes(rem_bytes)}` из `{format_bytes(prem_total_bytes)}`\n"
+                f"• Остаток лимита: `{format_bytes(rem_bytes) if prem_total_bytes else 'Безлимит'}` из `{format_bytes(prem_total_bytes) if prem_total_bytes else 'Безлимит'}`\n"
                 f"• Действует до: `{format_expiry_human(prem_expiry)}`\n"
                 f"• Ссылка: `{prem_link}`\n"
             )
@@ -927,7 +881,7 @@ async def send_renew_result(message, result):
     link = f"{XUI_PUBLIC_URL}/pablodirov/{sub_uuid}"
     await message.answer_photo(photo=build_qr_photo(link), caption=(
         f"✅ Премиум активирован / продлён на {PREMIUM_RENEW_DAYS} дней!\n"
-        f"Лимит: {format_bytes(total)}\nДо: {format_expiry_human(expiry)}\n"
+        f"Общий лимит: {format_bytes(total) if total else 'Безлимит'}\nДо: {format_expiry_human(expiry)}\n"
         f"Ссылка: `{link}`\n{TERMS_NOTICE}"), parse_mode="Markdown")
 
 # Подписанный счёт: привязка к пользователю, цене и сроку действия.
@@ -956,7 +910,7 @@ async def trigger_premium_renew_action(target_message, tg_id):
         async with user_locks[tg_id]:
             if blocked(tg_id, "vpn") or blocked(tg_id, "bot"):
                 return
-            result = await panel_call(xui.renew_user_premium_by_recreate, tg_id)
+            result = await panel_call(xui.renew_user_premium, tg_id)
         await send_renew_result(target_message, result)
         return
     await target_message.answer_invoice(
@@ -1003,10 +957,15 @@ async def on_successful_payment(message):
                         logging.warning("Payment review notification failed")
                 return
             payment_store.put(charge, {**record, "status": "processing"})
-            result = await panel_call(xui.renew_user_premium_by_recreate, uid)
+            result = await panel_call(xui.renew_user_premium, uid)
             payment_store.put(charge, {**record, "status": "completed"})
         except Exception:
-            logging.error("Payment processing failed; manual reconciliation required")
+            logging.error("Payment processing failed; manual reconciliation required; charge=%s", charge)
+            if SUPPORT_ADMIN_ID:
+                try:
+                    await bot.send_message(SUPPORT_ADMIN_ID, f"Платёж {charge}, пользователь {uid}: требуется ручная проверка панели и журнала.")
+                except TelegramAPIError:
+                    logging.warning("Payment review notification failed")
             await message.answer(f"Оплата получена, но активация требует проверки. /paysupport. ID: {charge}")
             return
     # Ошибка доставки QR не должна приводить к повторному продлению.
