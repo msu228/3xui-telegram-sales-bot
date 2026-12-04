@@ -1619,7 +1619,79 @@ dp.callback_query.outer_middleware(ModerationMiddleware())
 def unresolved(uid, exclude=None):
     return any(k != exclude and r.get('tg_id') == uid and r.get('status') not in ('completed', 'refunded') for k,r in payment_store.records.items())
 
+def admin_user_rows(inbounds):
+    profiles = audit_profiles(inbounds, traffic=True)
+    users = defaultdict(dict)
+    for email, rows in profiles.items():
+        kind, uid = email.split('_', 1)
+        users[uid][kind] = rows
+    return users
+
+
+def profile_status(rows, now):
+    if not rows:
+        return 'нет'
+    states = {('истёк' if r['expiry'] > 0 and r['expiry'] <= now else 'срок действителен') for r in rows}
+    return '/'.join(sorted(states))
+
+
+def user_page_keyboard(cmd, page, pages, mode='all'):
+    buttons = []
+    if page > 1:
+        buttons.append(InlineKeyboardButton(text='◀', callback_data=f'admpage:{cmd}:{page-1}:{mode}'))
+    if page < pages:
+        buttons.append(InlineKeyboardButton(text='▶', callback_data=f'admpage:{cmd}:{page+1}:{mode}'))
+    rows = [buttons] if buttons else []
+    rows.append([InlineKeyboardButton(text='Админка', callback_data='adm:admin')])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def admin_overview(message, cmd, args):
+    mode = 'all'
+    page = 1
+    if args and args[0] in ('all', 'panel', 'payment', 'grant', 'promo', 'premium', 'expired'):
+        mode = args[0]; args = args[1:]
+    allowed = {'changes': {'all','panel','payment','grant'}, 'users': {'all','promo','premium','expired'}, 'stats': {'all'}}
+    if mode not in allowed[cmd] or len(args)>1 or (args and (not args[0].isdigit() or len(args[0])>8 or int(args[0])<1)):
+        await message.answer(ADMIN_HELP[cmd]); return
+    if args: page = int(args[0])
+    if cmd == 'changes':
+        try: await panel_call(audit_scan)
+        except Exception: await message.answer('Панель недоступна; сохранённая история.')
+        events = [(uid,e) for uid, es in audit_store.records.get('events',{}).items() for e in es if mode=='all' or e.get('source','').startswith(mode)]
+        events.sort(key=lambda pair: pair[1].get('time',0), reverse=True)
+        size=5; pages=max(1,(len(events)+size-1)//size); page=min(page,pages)
+        await message.answer(f'Общая история: {len(events)} событий | {page}/{pages} | {mode}', reply_markup=user_page_keyboard(cmd,page,pages,mode))
+        for uid,e in events[(page-1)*size:page*size]:
+            before,after=e['before'],e['after']
+            text=f"{audit_date(e['time'])} | {user_label(uid)} | {e['profile']} | {e['source']}\nДо: {audit_state(before)}\nПосле: {audit_state(after)}"
+            if before and after and {r['identity'] for r in before}!={r['identity'] for r in after}: text+='\nИзменён UUID/subId.'
+            if e.get('charge'): text+='\nПлатёж: '+e['charge']
+            for i in range(0,len(text),3500): await message.answer(text[i:i+3500])
+        return
+    ibs=await panel_call(xui.get_all_inbounds)
+    users=admin_user_rows(ibs); now=int(time.time()*1000)
+    expired=lambda u: bool(u.get('prem')) and all(r['expiry']>0 and r['expiry']<=now for r in u['prem'])
+    if cmd=='stats':
+        promo=sum('tg' in u for u in users.values()); prem=sum('prem' in u for u in users.values()); exp=sum(expired(u) for u in users.values())
+        payments=list(payment_store.records.values())
+        await message.answer(f'📊 VPN-статистика\nУникальных пользователей: {len(users)}\nПромо: {promo}\nПремиум: {prem}\nОба профиля: {promo+prem-len(users)}\nПремиум с истёкшим сроком во всех инбаундах: {exp}\nПремиум с хотя бы одним неистёкшим/бессрочным профилем: {prem-exp}\nVPN-баны среди текущих пользователей: {sum(blocked(int(uid),"vpn") for uid in users)}\nИзвестные @ники: {sum(bool(identity_store.records.get(uid,{}).get("username")) for uid in users)}\nИнбаунды панели: {len(ibs)}\nПлатежи: {len(payments)}\nЗавершены: {sum(r.get("status")=="completed" for r in payments)}\nВозвращены: {sum(r.get("status")=="refunded" for r in payments)}\nОжидают проверки: {sum(r.get("status") not in ("completed","refunded") for r in payments)}\nСрок не гарантирует доступ: лимит или enable могут ограничивать подключение.', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='👥 Пользователи',callback_data='adm:users'),InlineKeyboardButton(text='📜 Все изменения',callback_data='adm:changes')]])); return
+    selected=[(uid,u) for uid,u in users.items() if mode=='all' or (mode=='promo' and 'tg' in u) or (mode=='premium' and 'prem' in u) or (mode=='expired' and expired(u))]
+    selected.sort(key=lambda pair:int(pair[0])); size=8; pages=max(1,(len(selected)+size-1)//size); page=min(page,pages)
+    await message.answer(f'👥 VPN-пользователи: {len(selected)} | {page}/{pages} | {mode}\nНики из локального журнала; расход по инбаундам без суммирования.',reply_markup=user_page_keyboard(cmd,page,pages,mode))
+    for uid,u in selected[(page-1)*size:page*size]:
+        lines=[user_label(uid)]
+        for kind, label in [('tg','Промо'),('prem','Премиум')]:
+            if kind in u: lines.append(f'{label}: {profile_status(u[kind],now)}\n{audit_state(u[kind])}')
+        if blocked(int(uid),'vpn'): lines.append('VPN-бан в боте')
+        text='\n'.join(lines)
+        for i in range(0,len(text),3500): await message.answer(text[i:i+3500])
+        await message.answer(f'Действия: {uid}',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Профиль',callback_data=f'admuser:userinfo:{uid}'),InlineKeyboardButton(text='История',callback_data=f'admuser:history:{uid}')]]))
+
+
 ADMIN_HELP = {
+    'changes': '/changes [all|panel|payment|grant] [PAGE] — общая история',
+    'users': '/users [all|promo|premium|expired] [PAGE] — список VPN-пользователей',
     'payment': '/payment CHARGE_ID — детали платежа', 'history': '/history ID — история подписок',
     'payments': '/payments — последние платежи', 'pending': '/pending — незавершённые платежи',
     'reconcile': '/reconcile CHARGE_ID — сверить начисление с панелью (без повторного начисления)',
@@ -1634,9 +1706,11 @@ ADMIN_HELP = {
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data='adm:'+cmd) for label,cmd in row] for row in [
         [('💳 Платежи','payments'),('⏳ Ожидают','pending')], [('🧾 Платёж','payment'),('📜 История','history')], [('👤 Клиент','userinfo'),('➕ Начислить','grant')],
-        [('📅 Дни','grantdays'),('💾 Трафик','grantgb')], [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('📖 Все команды','help')]]])
+        [('📅 Дни','grantdays'),('💾 Трафик','grantgb')], [('🔍 Сверка','reconcile'),('↩ Возврат','refund')], [('📊 Статистика','stats'),('🚫 Блокировки','banlist')], [('👥 Пользователи','users'),('📜 Все изменения','changes')], [('📖 Все команды','help')]]])
 
 async def admin_run(message, cmd, args):
+    if cmd in ('changes','users','stats'):
+        await admin_overview(message,cmd,args); return
     if cmd in ('grantdays', 'grantgb'):
         if len(args) != 2:
             await message.answer(ADMIN_HELP[cmd]); return
@@ -1668,10 +1742,6 @@ async def admin_run(message, cmd, args):
             await message.answer(f"{k}\nUID: {user_label(r.get('tg_id','?'))} | {r.get('amount','?')} Stars | {r.get('status','?')}\n{audit_date(r.get('time'))}", reply_markup=payment_keyboard(k))
         if not rows: await message.answer('Нет записей.')
         return
-    if cmd == 'stats':
-        ibs = await panel_call(xui.get_all_inbounds)
-        profiles = {c['email'] for ib in ibs for c in xui._parse_clients(ib) if c.get('email')}
-        await message.answer(f"Инбаунды: {len(ibs)}\nПромо: {sum(e.startswith('tg_') for e in profiles)}\nПремиум: {sum(e.startswith('prem_') for e in profiles)}\nПлатежи в журнале: {len(payment_store.records)}\nОжидают проверки: {sum(r.get('status') not in ('completed','refunded') for r in payment_store.records.values())}"); return
     if cmd in ('reconcile','refund'):
         if not args: await message.answer(ADMIN_HELP[cmd]); return
         charge = args[0]; rec = payment_store.records.get(charge)
@@ -1722,7 +1792,7 @@ async def admin_run(message, cmd, args):
         await message.answer(f'Начислено: {user_label(uid)}, до {format_expiry_human(result[2])}, лимит {format_bytes(result[3]) if result[3] else "Безлимит"}.'); return
     await message.answer(ADMIN_HELP.get(cmd,'Используйте /admin'))
 
-@dp.message(Command('admin','payment','history','payments','pending','reconcile','refund','userinfo','grant','grantdays','grantgb','stats'))
+@dp.message(Command('admin','changes','users','payment','history','payments','pending','reconcile','refund','userinfo','grant','grantdays','grantgb','stats'))
 async def admin_command(message):
     if message.from_user.id != SUPPORT_ADMIN_ID: return
     parts=message.text.split(); cmd=parts[0][1:].split('@')[0]
@@ -1738,6 +1808,20 @@ async def payment_detail_callback(callback):
     token = callback.data.split(':',1)[1]
     charge = next((k for k in payment_store.records if hashlib.sha256(k.encode()).hexdigest()[:32] == token), None)
     if charge: await send_payment_detail(callback.message, charge)
+
+@dp.callback_query(F.data.startswith('admpage:') | F.data.startswith('admuser:'))
+async def admin_overview_callback(callback):
+    await callback.answer()
+    if callback.from_user.id != SUPPORT_ADMIN_ID: return
+    try:
+        parts=callback.data.split(':')
+        if parts[0]=='admpage' and len(parts)==4 and parts[1] in ('users','changes'):
+            await admin_run(callback.message,parts[1],[parts[3],parts[2]])
+        elif parts[0]=='admuser' and len(parts)==3 and parts[1] in ('userinfo','history') and parts[2].isdigit():
+            await admin_run(callback.message,parts[1],[parts[2]])
+    except Exception:
+        logging.exception('Admin overview failed')
+        await callback.message.answer('Не удалось получить данные.')
 
 @dp.callback_query(F.data.startswith('adm:'))
 async def admin_callback(callback):
