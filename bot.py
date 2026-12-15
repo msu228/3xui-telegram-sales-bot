@@ -75,7 +75,7 @@ DNS_TUNNEL_PASSWORD = os.environ["DNS_TUNNEL_PASSWORD"]
 # Твой API-токен из панели (Настройки -> Безопасность -> API Token)
 
 # Список ID инбаундов для промо-подписок
-INBOUND_IDS = [ 20, 27]
+INBOUND_IDS = [20, 21]
 
 # Список ID инбаундов для премиум-подписок
 PREMIUM_INBOUND_IDS = [4, 6, 7, 8, 12, 13, 15, 16]
@@ -561,14 +561,47 @@ class XUIClient:
             client = dict(entries[0][1])
             if any(any(c.get(k) != client.get(k) for k in ("id", "subId", "enable", "totalGB", "expiryTime")) for _, c in entries):
                 raise RuntimeError("Inconsistent client records")
-            self.update_profile(email, client, present | targets)
+            for i in sorted(targets - present):
+                payload = {
+                    "id": i,
+                    "inboundId": i,
+                    "inboundIds": [i],
+                    "client": dict(client),
+                }
+
+                res = self.session.post(
+                    f"{self.base_url}/panel/api/clients/add",
+                    json=payload,
+                    timeout=10,
+                )
+
+                if res.status_code != 200 or not res.json().get("success"):
+                    raise RuntimeError(
+                        f"Panel add failed for inbound {i}: "
+                        f"HTTP {res.status_code}, "
+                        f"{res.json().get('msg', '')}"
+                    )
         else:
             for i in sorted(targets):
                 self.add_client_to_inbound(i, client_uuid, sub_uuid, email, tg_id,
                                            group_name, total_gb, expiry_time, limit_ip)
         confirmed = self.get_all_inbounds()
-        if not targets <= {int(ib["id"]) for ib in confirmed for c in self._parse_clients(ib) if c.get("email") == email and str(c.get("id")) == str(client_uuid)}:
-            raise RuntimeError("Sync verification failed")
+
+        actual = {
+            int(ib["id"])
+            for ib in confirmed
+            for c in self._parse_clients(ib)
+            if c.get("email") == email
+            and str(c.get("id")) == str(client_uuid)
+        }
+
+        if not targets <= actual:
+            raise RuntimeError(
+                f"Sync verification failed: "
+                f"expected={sorted(targets)}, "
+                f"actual={sorted(actual)}, "
+                f"missing={sorted(targets - actual)}"
+            )
 
     def update_profile(self, email, client, ids):
         from urllib.parse import quote
